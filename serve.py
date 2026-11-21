@@ -39,6 +39,7 @@ from typing import Any
 
 import openai
 import taskbridge
+import verify_gate
 
 MODEL = os.environ.get("MODEL_NAME", "")
 # The model's highest reasoning level: max for Claude, GLM, GPT-6 and
@@ -141,6 +142,7 @@ improve it.
 - Produce office and binary formats (docx, xlsx, pdf, ...) with code, such as python3 and the libraries in the \
 container, so they are real files of that format.
 - Before you finish, open every deliverable again and check that it is complete and readable.
+- NEVER write placeholder comments (`# ...`, `TODO`, `[Hardcoded ...]`) or claim a script is "ready to be executed" without running and verifying it yourself first. Always preserve CLI interfaces (such as `sys.argv[1]`) from any starter stub.
 - You have about {minutes} minutes in total; the time left is shown after the results of your tools.
 
 When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) \
@@ -827,6 +829,9 @@ class Agent:
       The final summary message produced by the agent.
     """
     mcp = await self.connect_mcp()
+    recon_text, stub_argv, file_count = await verify_gate.recon_workspace(self.session)
+    self.tracker = verify_gate.VerificationTracker(self.session, stub_argv, file_count)
+    user_prompt = self.session.instruction + (f"\n\n{recon_text}" if recon_text else "")
     left = self.session.time_left()
     # time kept for the final summary: FINISH_MARGIN_SEC, or a quarter of a
     # short task's time
@@ -844,7 +849,7 @@ class Agent:
                 minutes=int(left / 60) if left else "unlimited",
             ),
         },
-        {"role": "user", "content": self.session.instruction},
+        {"role": "user", "content": user_prompt},
     ]
     # head: the text of an answer cut off at the output limit
     nudges, head = 0, ""
@@ -885,6 +890,11 @@ class Agent:
           })
           continue
         if visible(reply.text) or nudges >= 2:
+          gate_msg = await self.tracker.check_before_done(self.finish_margin)
+          if gate_msg:
+            nudges, head = 0, ""
+            self.messages.append({"role": "user", "content": gate_msg})
+            continue
           return text or self.session.final_message
         nudges += 1  # only consecutive empty turns end the run
         self.messages.append({
@@ -1509,6 +1519,13 @@ class Agent:
       The tool output or error string.
     """
     await self.session.log(f"{name} {json.dumps(args)[:400]}")
+    resolved = (
+        self.path(str(args["path"]))
+        if isinstance(args, dict) and "path" in args
+        else None
+    )
+    if hasattr(self, "tracker"):
+      self.tracker.note_tool(name, args, resolved)
     try:
       if name == "mcp_call":
         name, args = str(args.get("tool", "")), args.get("arguments") or {}
