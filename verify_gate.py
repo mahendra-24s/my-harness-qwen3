@@ -30,6 +30,7 @@ STUB_PATTERNS = [
     (re.compile(r"\b(?:TODO|FIXME|TBD|PLACEHOLDER)\b"), "unresolved TODO/FIXME/TBD marker"),
     (re.compile(r"\bNotImplementedError\b"), "NotImplementedError stub"),
     (re.compile(r"submission stub was never replaced", re.I), "unreplaced starter stub"),
+    (re.compile(r"(?:\[|,|\()\s*\.\.\.\s*(?:\]|\)|,)"), "ellipsis placeholder literal (`...`)"),
 ]
 
 
@@ -190,6 +191,18 @@ class VerificationTracker:
             f"Original starter stub `{path}` accepted an output path via `sys.argv[1]`, "
             "but your version does not use `sys.argv`. Restore `sys.argv[1]` handling so the grader can invoke it."
         )
+
+    py_files = [p for p in self.written_files if p.endswith(".py")]
+    if py_files:
+      quoted = " ".join(f'"{p}"' for p in py_files)
+      try:
+        res = await self.session.exec(f"python3 -m py_compile {quoted}", 30)
+        if res.get("exit_code", 0) != 0:
+          issues.append(
+              f"Python syntax check (`py_compile`) failed:\n{res.get('output', '')[:800]}"
+          )
+      except Exception:
+        pass
 
     if self.python_written and not self.exec_after_last_write:
       py_paths = [p for p in self.written_files if p.endswith(".py")]

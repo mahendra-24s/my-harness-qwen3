@@ -60,6 +60,11 @@ RESPONSES_ONLY = re.compile(
 # (marked()); other models cache on their own.
 CACHE_MARK = "claude" in MODEL.lower()
 COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "150000"))
+MAX_TURNS = int(os.environ.get("MAX_TURNS", "0"))
+PER_CALL_TIMEOUT_SEC = int(os.environ.get("PER_CALL_TIMEOUT_SEC", "0"))
+MAX_REASONING_CHARS = int(os.environ.get("MAX_REASONING_CHARS", "0"))
+REPEAT_WINDOW = 600
+REPEAT_CHUNK = 60
 TOOL_RESULT_CHARS = 30_000
 # MCP tools are offered as functions up to this many characters of JSON in all
 DIRECT_MCP_CHARS = 40_000
@@ -750,6 +755,18 @@ class CutOff(asyncio.TimeoutError):  # pylint: disable=g-bad-exception-name
   """Raised when a streamed reply is cut off by its per-call deadline."""
 
 
+class RunawayStream(Exception):  # pylint: disable=g-bad-exception-name
+  """Raised when a model enters a repetition or runaway-thinking loop."""
+
+
+def has_repetition(buf: str) -> bool:
+  if len(buf) < REPEAT_WINDOW:
+    return False
+  tail = buf[-REPEAT_WINDOW:]
+  probe = tail[-REPEAT_CHUNK:]
+  return len(probe.strip()) >= 20 and tail.count(probe) >= 4
+
+
 class StreamBadRequest(openai.OpenAIError):  # pylint: disable=g-bad-exception-name
   """Raised when an SSE stream reports a non-retryable bad request error.
 
@@ -815,9 +832,9 @@ class Agent:
     self.context_window: int | None = None  # learned from a context-full error
     self.max_output = self.output_ceiling  # the limit the last call asked for
     # max_tokens once an endpoint refuses this one
-    self.token_limit = "max_completion_tokens"
-    # empty once an endpoint refuses it
-    self.effort = {"reasoning_effort": EFFORT}
+    self.token_limit = os.environ.get("TOKEN_LIMIT_PARAM") or "max_completion_tokens"
+    # empty once an endpoint refuses it or disabled via env
+    self.effort = {} if EFFORT.lower() in ("none", "off", "false", "0") else {"reasoning_effort": EFFORT}
     # whether calls go to the Responses API rather than Chat Completions
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
     self.finish_margin = FINISH_MARGIN_SEC
@@ -852,13 +869,31 @@ class Agent:
         {"role": "user", "content": user_prompt},
     ]
     # head: the text of an answer cut off at the output limit
-    nudges, head = 0, ""
+    nudges, head, turns, runaways = 0, "", 0, 0
     while True:
+      turns += 1
+      if MAX_TURNS > 0 and turns > MAX_TURNS:
+        return await self.finish(f"Turn limit ({MAX_TURNS}) reached.")
       left = self.session.time_left()
       if left is not None and left < self.finish_margin:
         return await self.finish("Time is almost up.")
       try:
         reply = await self.complete(head=head)
+      except RunawayStream as exc:
+        runaways += 1
+        await self.session.log(f"runaway guard triggered ({runaways}/4): {exc}")
+        if runaways >= 4:
+          return await self.finish("Stopped after repeated runaway responses.")
+        nudges, head = 0, ""
+        self.messages.append({
+            "role": "user",
+            "content": (
+                f"Your last response was cut short ({exc}). Keep reasoning brief, "
+                "do not repeat text, and immediately call one concrete tool "
+                "(bash, read_file, write_file, or edit_file) to make progress."
+            ),
+        })
+        continue
       except OutOfTime:
         return await self.finish(
             "Time is almost up, and the model is not answering."
@@ -1377,10 +1412,22 @@ class Agent:
         reply.extra = merged(reply.extra, extra_fields(delta, DELTA_FIELDS))
         for part in delta.tool_calls or []:
           reply.add_call(part)
+        if MAX_REASONING_CHARS > 0 and len(reply.reasoning) > MAX_REASONING_CHARS and not reply.calls:
+          await stream.close()
+          raise RunawayStream(f"reasoning exceeded {MAX_REASONING_CHARS} chars")
+        if has_repetition(reply.reasoning) or has_repetition(reply.text):
+          await stream.close()
+          raise RunawayStream("repetition loop detected")
 
+    budget = None if left is None else max(1.0, left - reserve)
+    call_cap = float(PER_CALL_TIMEOUT_SEC) if PER_CALL_TIMEOUT_SEC > 0 else None
+    timeout = min(budget, call_cap) if (budget is not None and call_cap is not None) else (budget if budget is not None else call_cap)
+    hit_per_call = call_cap is not None and (budget is None or call_cap < budget)
     try:
-      await asyncio.wait_for(read(), None if left is None else left - reserve)
+      await asyncio.wait_for(read(), timeout)
     except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+      if isinstance(exc, asyncio.TimeoutError) and hit_per_call:
+        raise RunawayStream(f"single turn exceeded {PER_CALL_TIMEOUT_SEC}s") from None
       if head is not None:
         self.session.final_message = (
             visible(head + reply.text) or self.session.final_message

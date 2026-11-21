@@ -20,8 +20,13 @@ install: >-
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
-  MAX_OUTPUT_TOKENS: "6000"
+  TOKEN_LIMIT_PARAM: "max_tokens"
+  REASONING_EFFORT: "low"
+  MAX_OUTPUT_TOKENS: "4096"
   COMPACT_AT_TOKENS: "10000"
+  MAX_REASONING_CHARS: "8000"
+  PER_CALL_TIMEOUT_SEC: "180"
+  MAX_TURNS: "35"
   ENABLE_AUTO_RECON: "1"
   ENABLE_VERIFY_GATE: "1"
   MAX_VERIFY_RETRIES: "3"
