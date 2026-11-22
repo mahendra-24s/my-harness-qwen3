@@ -1684,7 +1684,7 @@ class Agent:
           "(skipped re-reading to preserve context window). Proceed directly to reading project input files."
       )
     ext = posixpath.splitext(resolved)[1].lower()
-    if ext in (".pdf", ".docx", ".xlsx"):
+    if ext in (".pdf", ".docx", ".xlsx", ".dxf"):
       extracted = await verify_gate.extract_binary_doc(self.session, resolved)
       if extracted is not None:
         return extracted
@@ -1694,7 +1694,15 @@ class Agent:
           f"{path} is a binary file ({len(data)} bytes); inspect it with bash"
           " (python3, unzip -l, ...)"
       )
-    return data.decode("utf-8", "replace") or "(empty file)"
+    text = data.decode("utf-8", "replace") or "(empty file)"
+    if len(text) > 5000:
+      lines = text.splitlines()
+      return (
+          text[:4000]
+          + f"\n... [TRUNCATED: showing first 4000 of {len(text)} chars ({len(lines)} lines) "
+          f"from `{resolved}`. Parse the full file with Python or `grep`/`sed` via `bash`.]"
+      )
+    return text
 
   async def write_file(
       self, path: str, content: str, append: bool = False

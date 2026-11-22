@@ -1,4 +1,4 @@
-"""Generalizable workspace reconnaissance, doc extraction, loop guard, and verification gate."""
+"""Generalizable workspace reconnaissance, doc/DXF extraction, loop guard, and verification gate."""
 
 from __future__ import annotations
 
@@ -45,12 +45,14 @@ DELIVERABLE_RE = re.compile(
 )
 
 DELIVERABLE_MEMBER_RE = re.compile(
-    r"^(?:#{2,4}\s*(?:\d+\.\s*)?|[-*]\s+)[`*]*([A-Za-z0-9_.-]+\.(?:xlsx|docx|pdf|csv|json|md|dxf|txt|ifc|py))[`*]*(?:\s|$|[—–:-])",
-    re.M,
+    r"(?:(?<![A-Za-z0-9_./-])|(?:output|submission)/)"
+    r"[`*]*([A-Za-z0-9_.-]+\.(?:xlsx|docx|pdf|csv|json|md|dxf|txt|ifc|py))[`*]*"
+    r"(?=$|[\s`\"'),.:;—–-])"
 )
 
 GENERIC_ROOTS = {"/filesystem", "/app", "/app/files", "/"}
 RESERVED_SUBDIRS = {"output", "submission", "project", "templates", "library", "tmp"}
+INPUT_PATH_PREFIXES = ("project/", "templates/", "specs/", "vendor_data/", "library/", "15_model/", "inputs/", "data/")
 
 
 def detect_project_root(instruction: str, workdir: str) -> str:
@@ -101,7 +103,7 @@ def extract_expected_deliverables(instruction: str, workdir: str) -> list[str]:
 
 
 def extract_zip_expected_members(instruction: str) -> list[str]:
-  """Extracts exact required member filenames listed inside the ## Deliverable(s) section."""
+  """Extracts required member filenames from the ## Deliverable(s) section across headers, bullets, tables, and prose."""
   if not instruction:
     return []
   m = re.search(r"^##\s+Deliverables?\b(.*)$", instruction, re.I | re.M | re.S)
@@ -110,16 +112,34 @@ def extract_zip_expected_members(instruction: str) -> list[str]:
   body = m.group(1)
   next_h2 = re.search(r"^##\s+", body, re.M)
   section = body[: next_h2.start()] if next_h2 else body
+
   members: list[str] = []
   seen: set[str] = set()
-  for match in DELIVERABLE_MEMBER_RE.finditer(section):
-    fname = match.group(1).strip()
-    low = fname.lower()
-    if low.endswith(".zip") or "template" in low:
+  for line in section.splitlines():
+    stripped = line.strip()
+    if not stripped:
       continue
-    if fname not in seen:
-      seen.add(fname)
-      members.append(fname)
+    # Only scan structural deliverable lines (headings, list items, table rows, or lines with backticked filenames)
+    is_struct = bool(re.match(r"^(?:#{2,4}\s+|[-*]\s+|\d+\.\s+|\|)", stripped)) or ("`" in stripped)
+    if not is_struct:
+      continue
+    low_line = stripped.lower()
+    for match in DELIVERABLE_MEMBER_RE.finditer(stripped):
+      fname = match.group(1).strip()
+      low = fname.lower()
+      if low.endswith(".zip") or "template" in low or low in ("task.md", "instruction.md", "readme.md"):
+        continue
+      # Skip references to input directories immediately preceding the match
+      prefix = low_line[max(0, match.start() - 32): match.start()]
+      if any(ip in prefix for ip in INPUT_PATH_PREFIXES) or "from `" in prefix or "in `templates" in prefix:
+        continue
+      # Ignore example/reference filenames mentioned only inside parentheses
+      if "(" in stripped[:match.start()] and ")" not in stripped[stripped.rfind("(", 0, match.start()):match.start()]:
+        if "e.g." in low_line[:match.start()] or "from " in prefix:
+          continue
+      if fname not in seen:
+        seen.add(fname)
+        members.append(fname)
   return members
 
 
@@ -129,12 +149,15 @@ def is_scratch_path(path: str) -> bool:
 
 
 async def extract_binary_doc(session: taskbridge.Session, path: str) -> str | None:
-  """Extracts clean readable text/tables from .docx, .xlsx, or .pdf inside the container."""
+  """Extracts readable text/tables from .docx, .xlsx, .pdf, or .dxf and caches full text in /tmp/extracted/ in ONE call."""
   path_json = json.dumps(path)
+  safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", posixpath.basename(path)) + ".txt"
+  cache_json = json.dumps(f"/tmp/extracted/{safe_name}")
   cmd = (
       "python3 - <<'PY'\n"
-      "import json, os, shutil, subprocess, zipfile, xml.etree.ElementTree as ET\n"
+      "import collections, json, os, shutil, subprocess, zipfile, xml.etree.ElementTree as ET\n"
       f"p = {path_json}\n"
+      f"cache_path = {cache_json}\n"
       "if not os.path.isfile(p):\n"
       "  print(f'ERROR: file not found: {p}')\n"
       "  raise SystemExit(0)\n"
@@ -175,7 +198,7 @@ async def extract_binary_doc(session: taskbridge.Session, path: str) -> str | No
       "          out.append(f'R{r_idx}: ' + ' | '.join('' if v is None else str(v)[:80] for v in vals[:16]))\n"
       "          shown += 1\n"
       "          if shown >= 80:\n"
-      "            out.append('... (sheet truncated at 80 non-empty rows; inspect full sheet with openpyxl in Python)')\n"
+      "            out.append('... (sheet truncated at 80 non-empty rows; inspect full sheet with openpyxl)')\n"
       "            break\n"
       "  elif ext == '.pdf':\n"
       "    text = ''\n"
@@ -195,32 +218,45 @@ async def extract_binary_doc(session: taskbridge.Session, path: str) -> str | No
       "          pages = [f'--- Page {i+1} ---\\n' + (pg.extract_text() or '') for i, pg in enumerate(pdf.pages[:40])]\n"
       "          text = '\\n'.join(pages)\n"
       "    out.append(text or '(no extractable text in PDF)')\n"
+      "  elif ext == '.dxf':\n"
+      "    import ezdxf\n"
+      "    doc = ezdxf.readfile(p)\n"
+      "    msp = doc.modelspace()\n"
+      "    layers = [l.dxf.name for l in doc.layers]\n"
+      "    counts = collections.Counter(e.dxftype() for e in msp)\n"
+      "    by_layer = collections.Counter(getattr(e.dxf, 'layer', '?') for e in msp)\n"
+      "    out.append(f'DXF version: {doc.dxfversion} | Total modelspace entities: {sum(counts.values())}')\n"
+      "    out.append(f'Layers ({len(layers)}): ' + ', '.join(layers[:40]))\n"
+      "    out.append('Entity types: ' + json.dumps(dict(counts.most_common(15))))\n"
+      "    out.append('Entities by layer: ' + json.dumps(dict(by_layer.most_common(20))))\n"
+      "    texts = []\n"
+      "    for e in msp:\n"
+      "      et = e.dxftype()\n"
+      "      if et == 'TEXT':\n"
+      "        pos = e.dxf.insert\n"
+      "        texts.append(f'[{e.dxf.layer}] ({pos.x:.2f},{pos.y:.2f}): {e.dxf.text}')\n"
+      "      elif et == 'MTEXT':\n"
+      "        pos = e.dxf.insert\n"
+      "        texts.append(f'[{e.dxf.layer}] ({pos.x:.2f},{pos.y:.2f}): {e.plain_text().replace(chr(10), \" \")[:120]}')\n"
+      "    if texts:\n"
+      "      out.append(f'\\n--- Text annotations ({len(texts)} total, showing up to 120) ---')\n"
+      "      out.extend(texts[:120])\n"
       "except Exception as e:\n"
       "  out.append(f'ERROR extracting {p}: {e}')\n"
-      "print('\\n'.join(out))\n"
+      "txt = '\\n'.join(out).strip()\n"
+      "os.makedirs(os.path.dirname(cache_path), exist_ok=True)\n"
+      "with open(cache_path, 'w', encoding='utf-8') as f:\n"
+      "  f.write(txt)\n"
+      "max_chars = 3500\n"
+      "if len(txt) > max_chars:\n"
+      "  print(f'[Extracted readable content from {p}]\\n' + txt[:max_chars] + f'\\n... [TRUNCATED: showing first {max_chars} of {len(txt)} chars. Full text saved to `{cache_path}` — use `grep -n` or `sed -n` on `{cache_path}` to read specific sections.]')\n"
+      "else:\n"
+      "  print(f'[Extracted readable content from {p}]\\n' + txt)\n"
       "PY"
   )
   try:
     res = await session.exec(cmd, 30)
     txt = (res.get("output") or "").strip()
-    if txt and not txt.startswith("ERROR: file not found:"):
-      safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", posixpath.basename(path)) + ".txt"
-      cache_path = f"/tmp/extracted/{safe_name}"
-      try:
-        await session.exec("mkdir -p /tmp/extracted", 10)
-        await session.write_file(cache_path, txt, append=False)
-      except Exception:
-        cache_path = None
-      max_chars = 3500
-      if len(txt) > max_chars:
-        tail_note = (
-            f"\n... [TRUNCATED: showing first {max_chars} of {len(txt)} chars. "
-            f"Full text saved to `{cache_path}` — use `bash` with `grep -n` or `sed -n` on `{cache_path}` to read specific sections.]"
-            if cache_path
-            else f"\n... [TRUNCATED at {max_chars} of {len(txt)} chars]"
-        )
-        return f"[Extracted readable content from {path}]\n{txt[:max_chars]}{tail_note}"
-      return f"[Extracted readable content from {path}]\n{txt}"
     return txt or None
   except Exception:
     return None
@@ -322,10 +358,10 @@ async def recon_workspace(
       f"Installed Python packages: {', '.join(pkgs) if pkgs else '(standard library only: csv, json, zipfile, xml, math)'}",
       f"Installed CLI tools: {', '.join(bins) if bins else '(standard coreutils)'}",
       "WORKFLOW RULES:",
-      "  1. PHASE 1 (READ INPUTS FIRST): Call `read_file` directly on project `.pdf`, `.docx`, `.xlsx`, `.json`, `.md`, or `.txt` files—`read_file` automatically extracts readable text and tables from PDF/DOCX/XLSX! NEVER guess or fabricate engineering parameters.",
-      "  2. NO COMPLEX `python3 -c` ONE-LINERS: For multi-line Python scripts (calculations, building Excel/DXF/IFC/zip), use `write_file` to save a `.py` file in `/tmp/` and run `python3 /tmp/<name>.py` via `bash`.",
-      "  3. PRESERVE TEMPLATES: Copy template `.xlsx` files and populate data rows strictly below the existing header row without altering sheet names, column headers, or numeric data types.",
-      "  4. CLEAN ZIP PACKAGING: Always build `.zip` deliverables in `'w'` mode (never `'a'`) using Python `zipfile.ZipFile(out_path, 'w')` with `zf.write(src, arcname=os.path.basename(src))` so each required file appears ONCE at the archive root.",
+      "  1. PHASE 1 (READ INPUTS FIRST): Call `read_file` directly on project `.pdf`, `.docx`, `.xlsx`, `.dxf`, `.json`, `.csv`, or `.txt` files—`read_file` automatically extracts readable text/tables/DXF summaries! NEVER guess or fabricate engineering parameters.",
+      "  2. NO COMPLEX `python3 -c` ONE-LINERS: Write clean `.py` scripts to `/tmp/work.py` using `write_file` and run `python3 /tmp/work.py` via `bash`.",
+      "  3. PRESERVE TEMPLATES & NUMERIC TYPES: Copy template `.xlsx` files into `output/` and populate rows below the existing header row using real numbers (not text placeholders).",
+      "  4. CLEAN ZIP PACKAGING: Build `.zip` deliverables in `'w'` mode using Python `zipfile.ZipFile(out_path, 'w')` with `zf.write(src, arcname=os.path.basename(src))`. After ANY edit to a deliverable file, you MUST re-run your zip script so `output/submission.zip` contains the updated file!",
   ]
   if tmpl_schemas:
     lines.append("\n[Template Workbook Schemas — preserve exact sheet names & header rows]")
@@ -463,7 +499,7 @@ class VerificationTracker:
       ):
         hints.append(
             "[TOOL HINT] `write_file`, `edit_file`, and `read_file` are built-in function tools, "
-            "NOT bash commands. Call them directly as tool calls (`read_file` also natively reads .pdf, .docx, and .xlsx)."
+            "NOT bash commands. Call them directly as tool calls (`read_file` also natively reads .pdf, .docx, .xlsx, and .dxf)."
         )
       if "ModuleNotFoundError" in result:
         pkg_list = ", ".join(self.available_pkgs) if self.available_pkgs else "standard library only"
@@ -480,6 +516,23 @@ class VerificationTracker:
             "[TOOL HINT] STOP using `python3 -c` one-liners with nested quotes or `with`/`for` blocks. "
             "Use `write_file` to save a clean script to `/tmp/work.py` and run `python3 /tmp/work.py`."
         )
+      if "ezdxf" in result or "ezdxf" in cmd:
+        if "'str' object has no attribute 'readline'" in result:
+          hints.append(
+              "[EZDXF HINT] Use `ezdxf.readfile(path)` to open a DXF file by path (NOT `ezdxf.read(path)`). Or call `read_file` on the `.dxf` directly."
+          )
+        if "unexpected keyword argument 'closed'" in result:
+          hints.append(
+              "[EZDXF HINT] Use `close=True` (not `closed=True`) in `msp.add_lwpolyline(points, close=True, dxfattribs={'layer': ...})`."
+          )
+        if "has no attribute 'set_position'" in result:
+          hints.append(
+              "[EZDXF HINT] Set text position with `msp.add_text(label, dxfattribs={'layer': '...', 'height': 1.0, 'insert': (x, y)})` or `.set_placement((x, y))`."
+          )
+        if "ParseException" in result and "pyparsing" in result:
+          hints.append(
+              "[EZDXF HINT] Avoid complex `msp.query(...)` syntax. Iterate `for e in msp:` and inspect `e.dxftype()` and `e.dxf.layer` directly."
+          )
       if "FileNotFoundError" in result and "zipfile" in result:
         hints.append(
             "[TOOL HINT] A file you tried to zip does not exist at that path. Run `ls -la output/` "
@@ -497,7 +550,7 @@ class VerificationTracker:
     return result + ("\n" + "\n".join(hints) if hints else "")
 
   async def missing_deliverables(self) -> list[str]:
-    """Checks expected deliverables, zip root layout, duplicate entries, required members, and Excel schema/rows."""
+    """Checks expected deliverables, zip root layout, duplicate/dummy entries, stale loose files, and Excel schema/rows."""
     if not self.expected_deliverables:
       return []
     paths_json = json.dumps(self.expected_deliverables)
@@ -527,7 +580,7 @@ class VerificationTracker:
         "      return os.path.join(tdir, fn)\n"
         "  return None\n"
         "\n"
-        "def validate_xlsx(label, raw_bytes):\n"
+        "def validate_xlsx(label, raw_bytes, in_zip=None):\n"
         "  if openpyxl is None:\n"
         "    return\n"
         "  try:\n"
@@ -535,13 +588,14 @@ class VerificationTracker:
         "  except Exception as e:\n"
         "    issues.append(f'Excel file `{label}` failed to open with openpyxl: {e}')\n"
         "    return\n"
+        "  rezip_note = f' IMPORTANT: After updating `{label}`, you MUST re-create `{in_zip}` in write mode (\"w\") so the new file is packed inside the zip!' if in_zip else ''\n"
         "  tpath = find_template(label)\n"
         "  if tpath:\n"
         "    try:\n"
         "      twb = openpyxl.load_workbook(tpath, data_only=False)\n"
         "      missing_sheets = [s for s in twb.sheetnames if s not in wb.sheetnames]\n"
         "      if missing_sheets:\n"
-        "        issues.append(f'Excel `{label}` is missing template sheet(s): {missing_sheets}')\n"
+        "        issues.append(f'Excel `{label}` is missing template sheet(s): {missing_sheets}.{rezip_note}')\n"
         "      for sn in twb.sheetnames:\n"
         "        if sn not in wb.sheetnames:\n"
         "          continue\n"
@@ -556,20 +610,21 @@ class VerificationTracker:
         "          got_row = [str(v).strip() for v in next(ws.iter_rows(min_row=hdr_row, max_row=hdr_row, values_only=True), []) if v is not None and str(v).strip()]\n"
         "          missing_cols = [c for c in tmpl_hdr[:6] if c not in got_row]\n"
         "          if missing_cols:\n"
-        "            issues.append(f'Excel `{label}` sheet `{sn}` row {hdr_row} is missing template header columns {missing_cols} (got {got_row[:8]}). Copy the template file and preserve row {hdr_row}.')\n"
+        "            issues.append(f'Excel `{label}` sheet `{sn}` row {hdr_row} is missing template header columns {missing_cols} (got {got_row[:8]}).{rezip_note}')\n"
         "          data_rows = 0\n"
         "          for row in ws.iter_rows(min_row=hdr_row + 1, values_only=True):\n"
         "            non_empty = [v for v in row if v is not None and str(v).strip() != '']\n"
         "            if len(non_empty) >= 2:\n"
         "              data_rows += 1\n"
         "          if data_rows == 0:\n"
-        "            issues.append(f'Excel `{label}` sheet `{sn}` has 0 populated data rows below header row {hdr_row}. Populate it with real computed values from the project documents.')\n"
+        "            issues.append(f'Excel `{label}` (inside `{in_zip}`)' if in_zip else f'Excel `{label}`')\n"
+        "            issues[-1] += f' sheet `{sn}` has 0 populated data rows below header row {hdr_row}. Populate it with real computed values from the project documents.{rezip_note}'\n"
         "    except Exception:\n"
         "      pass\n"
         "  else:\n"
         "    total_rows = sum(1 for sn in wb.sheetnames for r in wb[sn].iter_rows(values_only=True) if any(v is not None for v in r))\n"
         "    if total_rows < 2:\n"
-        "      issues.append(f'Excel `{label}` has fewer than 2 non-empty rows.')\n"
+        "      issues.append(f'Excel `{label}` has fewer than 2 non-empty rows.{rezip_note}')\n"
         "\n"
         "for p in paths:\n"
         "  if not os.path.isfile(p):\n"
@@ -582,12 +637,16 @@ class VerificationTracker:
         "    validate_xlsx(os.path.basename(p), open(p, 'rb').read())\n"
         "  elif p.endswith('.zip'):\n"
         "    try:\n"
+        "      zip_mtime = os.path.getmtime(p)\n"
         "      with zipfile.ZipFile(p) as zf:\n"
         "        infos = [i for i in zf.infolist() if not i.is_dir()]\n"
         "        names = [i.filename for i in infos]\n"
         "        if not names:\n"
         "          issues.append(f'Required zip `{p}` has 0 file entries.')\n"
         "          continue\n"
+        "        dummy_names = [n for n in names if os.path.basename(n).lower().startswith(('placeholder', 'dummy', 'temp', 'test'))]\n"
+        "        if dummy_names:\n"
+        "          issues.append(f'Zip `{p}` contains dummy/placeholder file(s) {dummy_names}. Remove them and package the real required deliverables.')\n"
         "        if len(names) != len(set(names)):\n"
         "          dups = sorted({n for n in names if names.count(n) > 1})\n"
         "          issues.append(f'Zip `{p}` contains duplicate entries {dups}. Rebuild it cleanly in write mode (`\"w\"`), never append mode (`\"a\"`).')\n"
@@ -606,15 +665,22 @@ class VerificationTracker:
         "            issues.append(\n"
         "                f'Zip `{p}` is missing required file(s) at its root: {missing} (currently contains: {names}).'\n"
         "            )\n"
+        "        # Detect stale zip when a newer loose deliverable exists on disk\n"
+        "        for info in infos:\n"
+        "          base = os.path.basename(info.filename)\n"
+        "          for cand in (os.path.join(project_root, 'output', base), os.path.join(project_root, base)):\n"
+        "            if os.path.isfile(cand) and os.path.getmtime(cand) > zip_mtime + 1.0:\n"
+        "              issues.append(f'Loose file `{cand}` was modified AFTER `{p}` was built! Re-create `{p}` in write mode (\"w\") to include your latest `{base}`.')\n"
+        "              break\n"
         "        seen_xlsx = set()\n"
         "        for info in infos:\n"
         "          if info.filename.endswith('.xlsx') and info.filename not in seen_xlsx:\n"
         "            seen_xlsx.add(info.filename)\n"
-        "            validate_xlsx(info.filename, zf.read(info))\n"
+        "            validate_xlsx(info.filename, zf.read(info), in_zip=p)\n"
         "          elif info.filename.endswith(('.md', '.txt', '.csv', '.json', '.py')) and info.file_size < 500000:\n"
         "            txt = zf.read(info).decode('utf-8', 'replace')\n"
         "            if re.search(r'\\b(TODO|FIXME|TBD|PLACEHOLDER)\\b', txt, re.I):\n"
-        "              issues.append(f'File `{info.filename}` inside `{p}` still contains placeholder/TODO text — replace with real engineering values.')\n"
+        "              issues.append(f'File `{info.filename}` inside `{p}` still contains placeholder/TODO text — replace with real engineering values and re-zip `{p}`.')\n"
         "    except Exception as e:\n"
         "      issues.append(f'Required zip `{p}` is invalid/corrupt: {e}')\n"
         "print(json.dumps(issues))\n"
@@ -639,7 +705,7 @@ class VerificationTracker:
     if is_real_task and self.input_read_count == 0:
       issues.append(
           "You have NOT read any project input documents (PDFs, DOCX specs, schedules, drawings, or data files) yet. "
-          "Call `read_file` directly on the key project PDF/DOCX/XLSX files (it extracts readable text and tables automatically) "
+          "Call `read_file` directly on the key project PDF/DOCX/XLSX/DXF files (it extracts readable text and tables automatically) "
           "and compute real values from them before finalizing deliverables."
       )
 
@@ -709,6 +775,6 @@ class VerificationTracker:
     return (
         "VERIFICATION CHECK FAILED — do NOT finish yet. Fix every issue below using your tools:\n"
         f"{bullet_list}\n\n"
-        "Fix these issues in place inside the project directory, verify every required deliverable "
-        "exists at its exact path on disk, and only then give your final summary."
+        "Fix these issues in place inside the project directory, re-pack any `.zip` archive in `'w'` mode, "
+        "and only then give your final summary."
     )
