@@ -1678,6 +1678,11 @@ class Agent:
       Decoded file contents, or a notice if the file is binary or empty.
     """
     resolved = self.path(path)
+    if posixpath.basename(resolved).lower() == "task.md" and len(self.session.instruction) > 2000:
+      return (
+          f"{path} is already included verbatim in your initial user prompt above "
+          "(skipped re-reading to preserve context window). Proceed directly to reading project input files."
+      )
     ext = posixpath.splitext(resolved)[1].lower()
     if ext in (".pdf", ".docx", ".xlsx"):
       extracted = await verify_gate.extract_binary_doc(self.session, resolved)
@@ -1706,6 +1711,13 @@ class Agent:
     """
     note = ""
     resolved = self.path(path)
+    ext = posixpath.splitext(resolved)[1].lower()
+    if ext in (".zip", ".xlsx", ".docx", ".pdf"):
+      return (
+          f"ERROR: Refused to write binary file `{path}` via `write_file` (plain text corrupts {ext} files). "
+          "Instead, use `write_file` to create a Python script in `/tmp/build.py` using `openpyxl`/`zipfile` "
+          "and execute `python3 /tmp/build.py` via `bash`."
+      )
     if resolved.endswith(".py") and "\n" not in content and content.count("\\n") >= 2:
       try:
         compile(content, path, "exec")

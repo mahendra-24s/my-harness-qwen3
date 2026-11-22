@@ -204,6 +204,22 @@ async def extract_binary_doc(session: taskbridge.Session, path: str) -> str | No
     res = await session.exec(cmd, 30)
     txt = (res.get("output") or "").strip()
     if txt and not txt.startswith("ERROR: file not found:"):
+      safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", posixpath.basename(path)) + ".txt"
+      cache_path = f"/tmp/extracted/{safe_name}"
+      try:
+        await session.exec("mkdir -p /tmp/extracted", 10)
+        await session.write_file(cache_path, txt, append=False)
+      except Exception:
+        cache_path = None
+      max_chars = 3500
+      if len(txt) > max_chars:
+        tail_note = (
+            f"\n... [TRUNCATED: showing first {max_chars} of {len(txt)} chars. "
+            f"Full text saved to `{cache_path}` — use `bash` with `grep -n` or `sed -n` on `{cache_path}` to read specific sections.]"
+            if cache_path
+            else f"\n... [TRUNCATED at {max_chars} of {len(txt)} chars]"
+        )
+        return f"[Extracted readable content from {path}]\n{txt[:max_chars]}{tail_note}"
       return f"[Extracted readable content from {path}]\n{txt}"
     return txt or None
   except Exception:
@@ -269,7 +285,7 @@ async def recon_workspace(
       "              while vals and vals[-1] is None:\n"
       "                vals.pop()\n"
       "              preview.append({'row': r_idx, 'vals': [str(v)[:50] if v is not None else '' for v in vals[:14]]})\n"
-      "            if len(preview) >= 4:\n"
+      "            if len(preview) >= 2:\n"
       "              break\n"
       "          sheets[sn] = preview\n"
       "        tmpl_schemas[p] = sheets\n"
@@ -277,7 +293,7 @@ async def recon_workspace(
       "        tmpl_schemas[p] = {'error': str(e)}\n"
       "print(json.dumps({\n"
       "  'cwd': os.getcwd(), 'python': sys.executable,\n"
-      "  'files': files[:120], 'total': len(files), 'stubs': stubs,\n"
+      "  'files': files[:70], 'total': len(files), 'stubs': stubs,\n"
       "  'pkgs': pkgs, 'bins': bins, 'tmpl_schemas': tmpl_schemas,\n"
       "}))\n"
       "PY"
@@ -321,7 +337,7 @@ async def recon_workspace(
             lines.append(f"    Sheet `{sn}`:")
             for r in rows:
               lines.append(f"      Row {r['row']}: {r['vals']}")
-  lines.append(f"\nTotal files found: {total} (showing up to 120):")
+  lines.append(f"\nTotal files found: {total} (showing up to 70):")
   for path, size in data.get("files", []):
     lines.append(f"  - {path} ({size} bytes)")
   if stubs:
@@ -463,6 +479,12 @@ class VerificationTracker:
         hints.append(
             "[TOOL HINT] STOP using `python3 -c` one-liners with nested quotes or `with`/`for` blocks. "
             "Use `write_file` to save a clean script to `/tmp/work.py` and run `python3 /tmp/work.py`."
+        )
+      if "FileNotFoundError" in result and "zipfile" in result:
+        hints.append(
+            "[TOOL HINT] A file you tried to zip does not exist at that path. Run `ls -la output/` "
+            "first, generate every required deliverable inside `output/` (never `touch` empty 0-byte files), "
+            "then zip them from `output/`."
         )
       if "Duplicate name:" in result:
         hints.append(
