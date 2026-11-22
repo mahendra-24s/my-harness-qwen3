@@ -821,6 +821,7 @@ class Agent:
 
   def __init__(self, session: taskbridge.Session):
     self.session = session
+    self.project_root = session.workdir
     self.tools = list(TOOLS)
     self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
     self.messages: list[dict[str, Any]] = []
@@ -848,6 +849,7 @@ class Agent:
     mcp = await self.connect_mcp()
     recon_text, stub_argv, file_count, avail_pkgs = await verify_gate.recon_workspace(self.session)
     self.tracker = verify_gate.VerificationTracker(self.session, stub_argv, file_count, avail_pkgs)
+    self.project_root = self.tracker.project_root
     user_prompt = self.session.instruction + (f"\n\n{recon_text}" if recon_text else "")
     left = self.session.time_left()
     # time kept for the final summary: FINISH_MARGIN_SEC, or a quarter of a
@@ -1633,10 +1635,11 @@ class Agent:
     Returns:
       The resolved container path string.
     """
+    base = self.project_root or self.session.workdir
     return (
         path
         if path.startswith("/")
-        else posixpath.join(self.session.workdir, path)
+        else posixpath.join(base, path)
     )
 
   async def bash(self, command: str, timeout_sec: int = 120) -> str:
@@ -1654,6 +1657,8 @@ class Agent:
     left = self.session.time_left()
     if left is not None:
       cap = min(cap, max(1, int(left - self.finish_margin)))
+    if self.project_root and self.project_root != self.session.workdir:
+      command = f'cd "{self.project_root}" 2>/dev/null || true\n{command}'
     result = await self.session.exec(
         command, taskbridge.positive_int(timeout_sec, 120, cap)
     )
@@ -1672,8 +1677,14 @@ class Agent:
     Returns:
       Decoded file contents, or a notice if the file is binary or empty.
     """
-    data = await self.session.read_file(self.path(path))
-    if b"\0" in data[:8192]:
+    resolved = self.path(path)
+    ext = posixpath.splitext(resolved)[1].lower()
+    if ext in (".pdf", ".docx", ".xlsx"):
+      extracted = await verify_gate.extract_binary_doc(self.session, resolved)
+      if extracted is not None:
+        return extracted
+    data = await self.session.read_file(resolved)
+    if b"\0" in data[:8192] or data[:4] == b"PK\x03\x04":
       return (
           f"{path} is a binary file ({len(data)} bytes); inspect it with bash"
           " (python3, unzip -l, ...)"
@@ -1693,10 +1704,23 @@ class Agent:
     Returns:
       Confirmation string with the resulting file size in bytes.
     """
+    note = ""
+    resolved = self.path(path)
+    if resolved.endswith(".py") and "\n" not in content and content.count("\\n") >= 2:
+      try:
+        compile(content, path, "exec")
+      except SyntaxError:
+        candidate = content.replace("\\n", "\n").replace("\\t", "\t")
+        try:
+          compile(candidate, path, "exec")
+          content = candidate
+          note = " (auto-fixed escaped newlines)"
+        except SyntaxError:
+          pass
     size = await self.session.write_file(
-        self.path(path), content, append=bool(append)
+        resolved, content, append=bool(append)
     )
-    return f"{path} now holds {size} bytes"
+    return f"{path} now holds {size} bytes{note}"
 
   async def edit_file(
       self, path: str, old_text: str, new_text: str, replace_all: bool = False
