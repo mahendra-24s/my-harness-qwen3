@@ -846,8 +846,8 @@ class Agent:
       The final summary message produced by the agent.
     """
     mcp = await self.connect_mcp()
-    recon_text, stub_argv, file_count = await verify_gate.recon_workspace(self.session)
-    self.tracker = verify_gate.VerificationTracker(self.session, stub_argv, file_count)
+    recon_text, stub_argv, file_count, avail_pkgs = await verify_gate.recon_workspace(self.session)
+    self.tracker = verify_gate.VerificationTracker(self.session, stub_argv, file_count, avail_pkgs)
     user_prompt = self.session.instruction + (f"\n\n{recon_text}" if recon_text else "")
     left = self.session.time_left()
     # time kept for the final summary: FINISH_MARGIN_SEC, or a quarter of a
@@ -942,11 +942,16 @@ class Agent:
         continue
       nudges, head = 0, ""
       for call, args in zip(reply.calls.values(), arguments):
-        result = (
-            await self.run_tool(call["name"], args)
-            if isinstance(args, dict)
-            else args
-        )
+        if isinstance(args, dict):
+          blocked = self.tracker.check_duplicate(call["name"], args)
+          if blocked:
+            await self.session.log(f"loop_guard blocked duplicate {call['name']}")
+            result = blocked
+          else:
+            result = await self.run_tool(call["name"], args)
+            result = self.tracker.annotate_result(call["name"], args, result)
+        else:
+          result = args
         if reply.finish == "length" and isinstance(args, str):
           result += (
               f" Your reply hit the {self.max_output}-token output limit; write"
@@ -956,8 +961,21 @@ class Agent:
             {"role": "tool", "tool_call_id": call["id"], "content": result}
         )
       left = self.session.time_left()
+      status_parts = []
       if left is not None:
-        self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
+        status_parts.append(f"{int(left // 60)} minutes left")
+      if MAX_TURNS > 0:
+        rem = max(0, MAX_TURNS - turns)
+        status_parts.append(f"{rem} turns left")
+        if rem == 5:
+          missing = await self.tracker.missing_deliverables()
+          miss_note = (" Missing: " + " ".join(missing)) if missing else ""
+          self.messages[-1]["content"] += (
+              "\n[BUDGET WARNING: Only 5 turns remain! Immediately write, package, "
+              f"and verify all final deliverables on disk now.{miss_note}]"
+          )
+      if status_parts:
+        self.messages[-1]["content"] += f"\n[{', '.join(status_parts)}]"
       if self.prompt_tokens > self.compact_at():
         await self.compact()
 
