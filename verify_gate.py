@@ -409,6 +409,7 @@ async def recon_workspace(
       "  2. NO COMPLEX `python3 -c` ONE-LINERS: Write clean `.py` scripts to `/tmp/work.py` using `write_file` and run `python3 /tmp/work.py` via `bash`.",
       "  3. PRESERVE TEMPLATES & NUMERIC TYPES: Copy template `.xlsx` files into `output/` and populate rows below the existing header row using real numbers (not text placeholders).",
       "  4. CLEAN ZIP PACKAGING: Build `.zip` deliverables in `'w'` mode using Python `zipfile.ZipFile(out_path, 'w')` with `zf.write(src, arcname=os.path.basename(src))`. After ANY edit to a deliverable file, you MUST re-run your zip script so `output/submission.zip` contains the updated file!",
+      "  5. STRICT ENGINEERING VERDICTS (NO HEDGING): Never conclude ACCEPTED, APPROVED, or COMPLIANT if ANY governing specification requirement, required test method or standard, RFI/submittal condition, or physical/code constraint is missing, substituted, or contradicted by the project record. Explicitly state REJECTED / NOT ACCEPTED, name each invalid contractor assumption or missing prerequisite, and verify your Conclusion strictly matches your Findings.",
   ]
   if tmpl_schemas:
     lines.append("\n[Template Workbook Schemas — preserve exact sheet names & header rows]")
