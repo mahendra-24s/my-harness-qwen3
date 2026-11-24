@@ -44,6 +44,12 @@ DELIVERABLE_RE = re.compile(
     r")(?=$|[\s`\"'),.:;])"
 )
 
+EXPLICIT_SAVE_RE = re.compile(
+    r"(?:save|write|deliver|output|create|submit|produce|record\s+as|memo\s+as)[^\n.]{0,90}?"
+    r"[`\"']?((?:/filesystem|/app/files)/[^\s`\"'(),;:]+\.(?:docx|xlsx|pdf|csv|json|md|dxf|txt|zip|py|ifc))[`\"']?",
+    re.I,
+)
+
 DELIVERABLE_MEMBER_RE = re.compile(
     r"(?:(?<![A-Za-z0-9_./-])|(?:output|submission)/)"
     r"[`*]*([A-Za-z0-9_.-]+\.(?:xlsx|docx|pdf|csv|json|md|dxf|txt|ifc|py))[`*]*"
@@ -86,6 +92,15 @@ def extract_expected_deliverables(instruction: str, workdir: str) -> list[str]:
     if resolved not in seen:
       seen.add(resolved)
       raw_paths.append(resolved)
+
+  for m in EXPLICIT_SAVE_RE.finditer(instruction or ""):
+    raw = posixpath.normpath(m.group(1).strip())
+    low = raw.lower()
+    if "template" in low or "/archive/" in low:
+      continue
+    if raw not in seen:
+      seen.add(raw)
+      raw_paths.append(raw)
 
   scoped_suffixes = {
       "/".join(p.split("/")[-2:])
@@ -358,7 +373,7 @@ async def recon_workspace(
       f"Installed Python packages: {', '.join(pkgs) if pkgs else '(standard library only: csv, json, zipfile, xml, math)'}",
       f"Installed CLI tools: {', '.join(bins) if bins else '(standard coreutils)'}",
       "WORKFLOW RULES:",
-      "  1. PHASE 1 (READ INPUTS FIRST): Call `read_file` directly on project `.pdf`, `.docx`, `.xlsx`, `.dxf`, `.json`, `.csv`, or `.txt` files—`read_file` automatically extracts readable text/tables/DXF summaries! NEVER guess or fabricate engineering parameters.",
+      "  1. PHASE 1 (EXHAUSTIVE AUDIT FIRST): Call `read_file` on ALL attached/referenced specs, schedules, logs, test reports, verification registers, and RFI logs (`read_file` natively extracts .pdf/.docx/.xlsx/.dxf). NEVER trust a contractor summary email or a single test report at face value—cross-check governing specs, prior register items, and RFIs for hidden non-conformances or missing tests.",
       "  2. NO COMPLEX `python3 -c` ONE-LINERS: Write clean `.py` scripts to `/tmp/work.py` using `write_file` and run `python3 /tmp/work.py` via `bash`.",
       "  3. PRESERVE TEMPLATES & NUMERIC TYPES: Copy template `.xlsx` files into `output/` and populate rows below the existing header row using real numbers (not text placeholders).",
       "  4. CLEAN ZIP PACKAGING: Build `.zip` deliverables in `'w'` mode using Python `zipfile.ZipFile(out_path, 'w')` with `zf.write(src, arcname=os.path.basename(src))`. After ANY edit to a deliverable file, you MUST re-run your zip script so `output/submission.zip` contains the updated file!",
@@ -539,6 +554,10 @@ class VerificationTracker:
             "first, generate every required deliverable inside `output/` (never `touch` empty 0-byte files), "
             "then zip them from `output/`."
         )
+      if ("exit code 126" in result or "import: command not found" in result) and ".py" in cmd:
+        hints.append(
+            "[TOOL HINT] Do NOT execute `.py` files directly as shell scripts. Always run them with `python3 /tmp/<script>.py`."
+        )
       if "Duplicate name:" in result:
         hints.append(
             "[TOOL HINT] You appended duplicate files to the zip! Always recreate `.zip` deliverables in `'w'` mode (overwrite), never `'a'`."
@@ -626,6 +645,24 @@ class VerificationTracker:
         "    if total_rows < 2:\n"
         "      issues.append(f'Excel `{label}` has fewer than 2 non-empty rows.{rezip_note}')\n"
         "\n"
+        "def validate_docx(label, raw_bytes):\n"
+        "  try:\n"
+        "    import docx\n"
+        "    doc = docx.Document(io.BytesIO(raw_bytes))\n"
+        "    parts = [para.text.strip() for para in doc.paragraphs if para.text.strip()]\n"
+        "    for tbl in doc.tables:\n"
+        "      for row in tbl.rows:\n"
+        "        parts.append(' '.join(c.text.strip() for c in row.cells if c.text.strip()))\n"
+        "    txt = '\\n'.join(parts)\n"
+        "  except Exception as e:\n"
+        "    issues.append(f'DOCX `{label}` is invalid/corrupt ({e}). Generate it properly using `python-docx` in Python.')\n"
+        "    return\n"
+        "  if len(txt) < 250:\n"
+        "    issues.append(f'DOCX `{label}` is too short ({len(txt)} chars). Populate all required engineering findings and calculations.')\n"
+        "  m = re.search(r'(\\[(?:your name|your title|insert[^\\]]*|todo[^\\]]*|tbd[^\\]]*)\\]|\\b(?:TODO|FIXME|TBD|PLACEHOLDER)\\b)', txt, re.I)\n"
+        "  if m:\n"
+        "    issues.append(f'DOCX `{label}` still contains template placeholder text (`{m.group(0)}`). Replace every placeholder with real values.')\n"
+        "\n"
         "for p in paths:\n"
         "  if not os.path.isfile(p):\n"
         "    issues.append(f'Required deliverable `{p}` does not exist yet. Create it at this exact path.')\n"
@@ -633,7 +670,9 @@ class VerificationTracker:
         "  if os.path.getsize(p) == 0:\n"
         "    issues.append(f'Required deliverable `{p}` is 0 bytes (empty).')\n"
         "    continue\n"
-        "  if p.endswith('.xlsx'):\n"
+        "  if p.endswith('.docx'):\n"
+        "    validate_docx(os.path.basename(p), open(p, 'rb').read())\n"
+        "  elif p.endswith('.xlsx'):\n"
         "    validate_xlsx(os.path.basename(p), open(p, 'rb').read())\n"
         "  elif p.endswith('.zip'):\n"
         "    try:\n"

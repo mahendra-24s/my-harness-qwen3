@@ -932,7 +932,10 @@ class Agent:
             nudges, head = 0, ""
             self.messages.append({"role": "user", "content": gate_msg})
             continue
-          return text or self.session.final_message
+          if text or self.session.final_message:
+            return text or self.session.final_message
+          written = sorted(self.tracker.written_files) if hasattr(self, "tracker") else []
+          return f"Run ended (empty model reply). Written files: {', '.join(written) if written else 'none'}."
         nudges += 1  # only consecutive empty turns end the run
         self.messages.append({
             "role": "user",
@@ -1011,7 +1014,10 @@ class Agent:
       )
     except (CutOff, openai.OpenAIError, OutOfTime):
       text = ""
-    return text or self.session.final_message
+    if text or self.session.final_message:
+      return text or self.session.final_message
+    written = sorted(self.tracker.written_files) if hasattr(self, "tracker") else []
+    return f"Run ended ({why}). Written files: {', '.join(written) if written else 'none'}."
 
   async def connect_mcp(self) -> str:
     """Connects to the task's MCP servers and registers their tools.
@@ -1066,11 +1072,21 @@ class Agent:
     servers: dict[str, list[str]] = {}
     for name, (server, _) in self.mcp.items():
       servers.setdefault(server.name, []).append(name)
-    return MCP_CATALOG.format(
-        catalog="\n".join(
-            f"{s}: {', '.join(names)}" for s, names in servers.items()
+    catalog_lines = []
+    for s, names in servers.items():
+      if len(names) <= 40:
+        catalog_lines.append(f"{s}: {', '.join(names)}")
+      else:
+        groups: dict[str, int] = {}
+        for n in names:
+          parts = n.split("_")
+          prefix = "_".join(parts[:2]) if len(parts) >= 2 else parts[0]
+          groups[prefix] = groups.get(prefix, 0) + 1
+        summary = ", ".join(f"{k}_* ({v})" for k, v in sorted(groups.items()))
+        catalog_lines.append(
+            f"{s} ({len(names)} tools grouped by prefix — call mcp_find with a keyword to get exact tool names and required parameters): {summary}"
         )
-    )
+    return MCP_CATALOG.format(catalog="\n".join(catalog_lines))
 
   def find_mcp(self, query: str) -> str:
     """Finds MCP tools matching `query` and formats their schemas.
@@ -1757,7 +1773,18 @@ class Agent:
       Confirmation string or an error message if `old_text` is missing or
       ambiguous.
     """
-    text = (await self.session.read_file(self.path(path))).decode("utf-8")
+    resolved = self.path(path)
+    ext = posixpath.splitext(resolved)[1].lower()
+    if ext in (".zip", ".xlsx", ".docx", ".pdf"):
+      return (
+          f"ERROR: Refused to edit binary file `{path}` via `edit_file` ({ext} is binary). "
+          "Use `write_file` to create a Python script in `/tmp/build.py` (using `python-docx` or `openpyxl`) "
+          "and run `python3 /tmp/build.py` via `bash`."
+      )
+    raw = await self.session.read_file(resolved)
+    if b"\0" in raw[:8192] or raw[:4] == b"PK\x03\x04":
+      return f"ERROR: `{path}` is a binary file; modify it using a Python script via `bash`."
+    text = raw.decode("utf-8", "replace")
     count = text.count(old_text) if old_text else 0
     if count == 0:
       return f"error: old_text was not found in {path}"
@@ -1835,31 +1862,41 @@ class Agent:
       cut -= 1
     if cut < 10:  # too few turns to be worth a notes call
       return bool(cuts)
+    text = ""
     try:
       notes = await self.stream(
           self.messages[:cut] + [{"role": "user", "content": SUMMARY_PROMPT}],
           "none",
           self.finish_margin,
       )
+      await self.report(notes)
+      if notes.finish is not None:
+        text = visible(notes.text)
+        if text and notes.finish == "length":
+          text += "\n[the notes were cut off at the output limit]"
     except (openai.APIError, StreamCut, asyncio.TimeoutError) as exc:
       await self.session.log(
           f"context: notes failed ({str(exc)[:200] or 'out of time'})"
       )
-      return bool(cuts)
-    await self.report(notes)
-    if notes.finish is None:
-      await self.session.log(
-          "context: the notes were cut short, so the turns are kept"
-      )
-      return bool(cuts)
-    text = visible(notes.text)
     if not text:
-      await self.session.log(
-          "context: the notes came back empty, so the turns are kept"
+      lines = []
+      for msg in self.messages[2:cut]:
+        role = msg.get("role")
+        if role == "assistant":
+          for tc in msg.get("tool_calls") or []:
+            fn = tc.get("function", {}).get("name", "?")
+            arg_str = str(tc.get("function", {}).get("arguments", ""))[:110]
+            lines.append(f"- called {fn}({arg_str})")
+        elif role == "tool":
+          snippet = str(msg.get("content", "")).replace("\n", " ")[:140]
+          if snippet:
+            lines.append(f"  -> {snippet}")
+      text = (
+          "Deterministic compaction log (earlier turns trimmed to fit context; "
+          "extracted docs remain cached in /tmp/extracted/):\n"
+          + "\n".join(lines[-24:])
       )
-      return bool(cuts)
-    if notes.finish == "length":
-      text += "\n[the notes were cut off at the output limit]"
+      await self.session.log("context: notes empty/failed — used deterministic compaction fallback")
     self.messages = (
         self.messages[:2]
         + [{
@@ -1872,6 +1909,7 @@ class Agent:
         }]
         + self.messages[cut:]
     )
+    self.prompt_tokens = self.estimate_prompt_tokens()
     await self.session.log(f"context: replaced {cut - 2} messages with notes")
     self.prompt_tokens = self.estimate_prompt_tokens()
     return True
