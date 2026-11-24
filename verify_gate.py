@@ -158,6 +158,33 @@ def extract_zip_expected_members(instruction: str) -> list[str]:
   return members
 
 
+ATTACHED_INPUT_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])([A-Za-z0-9][A-Za-z0-9_.-]{3,}\.(?:xlsx|pdf|docx|csv|json|dxf|ifc))(?=$|[\s`\"'),.:;])"
+)
+
+
+def extract_referenced_inputs(instruction: str, expected_deliverables: list[str]) -> list[str]:
+  """Extracts explicitly named input files (excluding templates & deliverables) mentioned in the prompt."""
+  deliv_bases = {posixpath.basename(p).lower() for p in expected_deliverables}
+  found: list[str] = []
+  seen: set[str] = set()
+  for m in ATTACHED_INPUT_RE.finditer(instruction or ""):
+    fname = m.group(1).strip()
+    low = fname.lower()
+    if (
+        "template" in low
+        or low in deliv_bases
+        or low.endswith(".zip")
+        or low in ("task.md", "instruction.md", "readme.md")
+    ):
+      continue
+    # Skip deliverable members listed under ## Deliverable(s)
+    if fname not in seen:
+      seen.add(fname)
+      found.append(fname)
+  return found
+
+
 def is_scratch_path(path: str) -> bool:
   norm = posixpath.normpath(path)
   return norm.startswith("/tmp/") or norm.startswith("/var/tmp/")
@@ -429,8 +456,11 @@ class VerificationTracker:
     )
     self.expected_zip_members = extract_zip_expected_members(session.instruction)
     self.written_files: dict[str, str] = {}
+    self.read_files: set[str] = set()
     self.read_or_exec_count = 0
     self.input_read_count = 0
+    deliv_and_members = list(self.expected_deliverables) + list(self.expected_zip_members)
+    self.referenced_inputs = extract_referenced_inputs(session.instruction, deliv_and_members)
     self.exec_after_last_write = False
     self.retries = 0
     self.recent_calls: list[tuple[str, str]] = []
@@ -477,6 +507,7 @@ class VerificationTracker:
       self.read_or_exec_count += 1
     if name == "read_file" and resolved_path:
       base = posixpath.basename(resolved_path).lower()
+      self.read_files.add(base)
       if not is_scratch_path(resolved_path) and "/output/" not in resolved_path and base != "task.md":
         self.input_read_count += 1
     if name in ("write_file", "edit_file") and resolved_path:
@@ -484,6 +515,10 @@ class VerificationTracker:
       self.recent_calls.clear()
       if is_scratch_path(resolved_path):
         body = str(args.get("content") or args.get("new_text") or "")
+        low_body = body.lower()
+        for ref in self.referenced_inputs:
+          if ref.lower() in low_body:
+            self.read_files.add(ref.lower())
         if self._looks_like_input_read(body):
           self.input_read_count += 1
       else:
@@ -494,6 +529,10 @@ class VerificationTracker:
         self.recent_calls = self.recent_calls[-20:]
       if name == "bash":
         cmd = str(args.get("command", ""))
+        low_cmd = cmd.lower()
+        for ref in self.referenced_inputs:
+          if ref.lower() in low_cmd:
+            self.read_files.add(ref.lower())
         if self._looks_like_input_read(cmd):
           self.input_read_count += 1
         if any(
@@ -548,6 +587,22 @@ class VerificationTracker:
           hints.append(
               "[EZDXF HINT] Avoid complex `msp.query(...)` syntax. Iterate `for e in msp:` and inspect `e.dxftype()` and `e.dxf.layer` directly."
           )
+        if "has no attribute 'add_rect'" in result:
+          hints.append(
+              "[EZDXF HINT] `msp` has no `add_rect`. Draw rectangles with `msp.add_lwpolyline([(x0,y0),(x1,y0),(x1,y1),(x0,y1)], close=True, dxfattribs={'layer': '...'})`."
+          )
+        if 'Invalid DXF attribute "position"' in result or 'Invalid DXF attribute "align"' in result:
+          hints.append(
+              "[EZDXF HINT] For `TEXT`, valid `dxfattribs` are `{'layer': '...', 'height': 1.0, 'insert': (x, y)}` (do NOT pass `position` or `align` in `dxfattribs`)."
+          )
+      if "Excel file format cannot be determined" in result:
+        hints.append(
+            "[TOOL HINT] That file is NOT an Excel workbook (likely a `.pdf`). Do NOT use `pd.read_excel()` on `.pdf` files — call `read_file` directly on the `.pdf` path to extract its text."
+        )
+      if "FileNotFoundError" in result and "zipfile" not in result:
+        hints.append(
+            "[TOOL HINT] Exact filename/extension not found. Check the exact file list from Workspace Reconnaissance (for example `.pdf` vs `.xlsx`) and call `read_file` on the exact path."
+        )
       if "FileNotFoundError" in result and "zipfile" in result:
         hints.append(
             "[TOOL HINT] A file you tried to zip does not exist at that path. Run `ls -la output/` "
@@ -747,6 +802,37 @@ class VerificationTracker:
           "Call `read_file` directly on the key project PDF/DOCX/XLSX/DXF files (it extracts readable text and tables automatically) "
           "and compute real values from them before finalizing deliverables."
       )
+    elif self.referenced_inputs:
+      unread_refs = [f for f in self.referenced_inputs if f.lower() not in self.read_files]
+      # Only enforce files that actually exist in the workspace
+      if unread_refs:
+        refs_json = json.dumps(unread_refs)
+        try:
+          chk = await self.session.exec(
+              "python3 - <<'PY'\n"
+              "import json, os\n"
+              f"targets = set(x.lower() for x in {refs_json})\n"
+              "found = []\n"
+              "for r in ['/filesystem', '/app/files', os.getcwd()]:\n"
+              "  if not os.path.isdir(r): continue\n"
+              "  for dp, _, fns in os.walk(r):\n"
+              "    for fn in fns:\n"
+              "      if fn.lower() in targets:\n"
+              "        p = os.path.join(dp, fn)\n"
+              "        if p not in found: found.append(p)\n"
+              "print(json.dumps(found))\n"
+              "PY",
+              15,
+          )
+          existing_unread = json.loads(chk.get("output", "").strip().splitlines()[-1])
+        except Exception:
+          existing_unread = []
+        if existing_unread:
+          issues.append(
+              "You have NOT read explicitly referenced project input file(s): "
+              + ", ".join(existing_unread[:5])
+              + ". Call `read_file` on each of these files, cross-check their findings against the specs/RFI log, and update your deliverable before finishing."
+          )
 
     issues.extend(await self.missing_deliverables())
 
