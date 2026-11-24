@@ -1673,6 +1673,29 @@ class Agent:
     left = self.session.time_left()
     if left is not None:
       cap = min(cap, max(1, int(left - self.finish_margin)))
+    stripped_cmd = command.strip()
+    if stripped_cmd.startswith("read_file ") and not any(
+        op in stripped_cmd for op in ("|", ";", "&&", "||", ">", "<", "\n")
+    ):
+      import shlex
+      try:
+        parts = shlex.split(stripped_cmd)
+      except ValueError:
+        parts = []
+      if len(parts) == 2 and parts[0] == "read_file":
+        target = parts[1]
+        resolved_target = self.path(target)
+        content = await self.read_file(target)
+        if hasattr(self, "tracker") and "error: file not found" not in content.lower():
+          base = posixpath.basename(resolved_target).lower()
+          self.tracker.read_files.add(base)
+          self.tracker.read_counts[base] = self.tracker.read_counts.get(base, 0) + 1
+          self.tracker.input_read_count += 1
+        return (
+            "[HARNESS NOTE: `read_file` is a built-in tool, not a bash command — "
+            "auto-routed to `read_file` for you. Call `read_file` directly next time.]\n"
+            + content
+        )
     if self.project_root and self.project_root != self.session.workdir:
       command = f'cd "{self.project_root}" 2>/dev/null || true\n{command}'
     result = await self.session.exec(

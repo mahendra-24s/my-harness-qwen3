@@ -228,7 +228,11 @@ async def extract_binary_doc(session: taskbridge.Session, path: str) -> str | No
       "  elif ext == '.xlsx':\n"
       "    import openpyxl\n"
       "    wb = openpyxl.load_workbook(p, data_only=True)\n"
-      "    for sn in wb.sheetnames:\n"
+      "    meta = [f'{s} ({wb[s].max_row}x{wb[s].max_column})' for s in wb.sheetnames]\n"
+      "    out.append('Workbook sheets (data sheets shown first): ' + ', '.join(meta))\n"
+      "    cover_keys = ('cover', 'title', 'readme', 'index', 'instructions')\n"
+      "    ordered = [s for s in wb.sheetnames if not any(k in s.lower() for k in cover_keys)] + [s for s in wb.sheetnames if any(k in s.lower() for k in cover_keys)]\n"
+      "    for sn in ordered:\n"
       "      ws = wb[sn]\n"
       "      out.append(f'=== Sheet: {sn} (rows={ws.max_row}, cols={ws.max_column}) ===')\n"
       "      shown = 0\n"
@@ -458,6 +462,7 @@ class VerificationTracker:
     self.expected_zip_members = extract_zip_expected_members(session.instruction)
     self.written_files: dict[str, str] = {}
     self.read_files: set[str] = set()
+    self.read_counts: dict[str, int] = {}
     self.read_or_exec_count = 0
     self.input_read_count = 0
     deliv_and_members = list(self.expected_deliverables) + list(self.expected_zip_members)
@@ -477,6 +482,16 @@ class VerificationTracker:
     return (name, json.dumps(args, sort_keys=True)[:300])
 
   def check_duplicate(self, name: str, args: dict[str, Any]) -> str | None:
+    if name == "read_file":
+      raw_p = str(args.get("path", "")).strip()
+      base = posixpath.basename(raw_p).lower() if raw_p else ""
+      if base and not is_scratch_path(raw_p) and self.read_counts.get(base, 0) >= 2:
+        safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", posixpath.basename(raw_p)) + ".txt"
+        return (
+            f"[HARNESS RE-READ GUARD — BLOCKED] You already read `{raw_p}` {self.read_counts[base]} times in this session. "
+            f"Do NOT re-read the entire file again. If you need a specific clause/number, run `grep -n <keyword> /tmp/extracted/{safe}` "
+            f"(or grep `{raw_p}` for text/XML/CSV) via `bash`, otherwise move forward to writing your deliverable."
+        )
     sig = self._signature(name, args)
     consec = 0
     for prev in reversed(self.recent_calls):
@@ -538,6 +553,11 @@ class VerificationTracker:
 
   def annotate_result(self, name: str, args: dict[str, Any], result: str) -> str:
     hints: list[str] = []
+    if name == "read_file" and self._last_resolved_path:
+      low_res = result.lower()
+      if not any(e in low_res for e in ("error: file not found", "no such file", "error: could not read")):
+        base = posixpath.basename(self._last_resolved_path).lower()
+        self.read_counts[base] = self.read_counts.get(base, 0) + 1
     if name in ("write_file", "edit_file"):
       is_err = result.lstrip().startswith(("error:", "ERROR:"))
       if is_err:
@@ -768,6 +788,11 @@ class VerificationTracker:
         "          issues.append(\n"
         "              f'Zip `{p}` has nested directory paths ({names[:5]}), but the task requires files AT THE ROOT of the zip. '\n"
         "              'Rebuild it with Python zipfile using `zf.write(src, arcname=os.path.basename(src))`.'\n"
+        "          )\n"
+        "        elif any(n.startswith(('filesystem/', 'app/')) or '/project/standards/' in n for n in names):\n"
+        "          issues.append(\n"
+        "              f'Zip `{p}` packed raw container/input paths ({names[:4]}) instead of clean deliverables. '\n"
+        "              'Rebuild it in write mode (w) with Python zipfile using `zf.write(src, arcname=os.path.basename(src))` containing ONLY your finished deliverables.'\n"
         "          )\n"
         "        if expected_members:\n"
         "          present = set(names) if want_root else {os.path.basename(n) for n in names}\n"
