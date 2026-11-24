@@ -289,9 +289,10 @@ async def extract_binary_doc(session: taskbridge.Session, path: str) -> str | No
       "os.makedirs(os.path.dirname(cache_path), exist_ok=True)\n"
       "with open(cache_path, 'w', encoding='utf-8') as f:\n"
       "  f.write(txt)\n"
-      "max_chars = 3500\n"
+      "max_chars = 5500\n"
       "if len(txt) > max_chars:\n"
-      "  print(f'[Extracted readable content from {p}]\\n' + txt[:max_chars] + f'\\n... [TRUNCATED: showing first {max_chars} of {len(txt)} chars. Full text saved to `{cache_path}` — use `grep -n` or `sed -n` on `{cache_path}` to read specific sections.]')\n"
+      "  head, tail = txt[:3800], txt[-1500:]\n"
+      "  print(f'[Extracted readable content from {p}]\\n' + head + f'\\n... [MIDDLE TRUNCATED ({len(txt)} total chars; full text cached at `{cache_path}` — use `grep -n` or `sed -n` to inspect middle sections)] ...\\n' + tail)\n"
       "else:\n"
       "  print(f'[Extracted readable content from {p}]\\n' + txt)\n"
       "PY"
@@ -464,12 +465,15 @@ class VerificationTracker:
     self.exec_after_last_write = False
     self.retries = 0
     self.recent_calls: list[tuple[str, str]] = []
+    self._last_resolved_path: str | None = None
 
   @staticmethod
   def _signature(name: str, args: dict[str, Any]) -> tuple[str, str]:
     if name == "bash":
       cmd = " ".join(str(args.get("command", "")).split())
       return (name, cmd)
+    if name == "edit_file":
+      return (name, f"{args.get('path', '')}::{str(args.get('old_text', ''))[:200]}")
     return (name, json.dumps(args, sort_keys=True)[:300])
 
   def check_duplicate(self, name: str, args: dict[str, Any]) -> str | None:
@@ -503,6 +507,7 @@ class VerificationTracker:
   def note_tool(
       self, name: str, args: dict[str, Any], resolved_path: str | None = None
   ) -> None:
+    self._last_resolved_path = resolved_path
     if name in ("read_file", "bash"):
       self.read_or_exec_count += 1
     if name == "read_file" and resolved_path:
@@ -510,20 +515,7 @@ class VerificationTracker:
       self.read_files.add(base)
       if not is_scratch_path(resolved_path) and "/output/" not in resolved_path and base != "task.md":
         self.input_read_count += 1
-    if name in ("write_file", "edit_file") and resolved_path:
-      self.written_files[resolved_path] = name
-      self.recent_calls.clear()
-      if is_scratch_path(resolved_path):
-        body = str(args.get("content") or args.get("new_text") or "")
-        low_body = body.lower()
-        for ref in self.referenced_inputs:
-          if ref.lower() in low_body:
-            self.read_files.add(ref.lower())
-        if self._looks_like_input_read(body):
-          self.input_read_count += 1
-      else:
-        self.exec_after_last_write = False
-    else:
+    if name not in ("write_file", "edit_file"):
       self.recent_calls.append(self._signature(name, args))
       if len(self.recent_calls) > 20:
         self.recent_calls = self.recent_calls[-20:]
@@ -546,6 +538,31 @@ class VerificationTracker:
 
   def annotate_result(self, name: str, args: dict[str, Any], result: str) -> str:
     hints: list[str] = []
+    if name in ("write_file", "edit_file"):
+      is_err = result.lstrip().startswith(("error:", "ERROR:"))
+      if is_err:
+        self.recent_calls.append(self._signature(name, args))
+        if len(self.recent_calls) > 20:
+          self.recent_calls = self.recent_calls[-20:]
+        if name == "edit_file" and "old_text was not found" in result:
+          hints.append(
+              "[TOOL HINT] `old_text` did not match exact indentation/text in the file. "
+              "For scripts in `/tmp/`, overwrite the full corrected script cleanly with `write_file` instead of retrying `edit_file`."
+          )
+      elif self._last_resolved_path:
+        rp = self._last_resolved_path
+        self.written_files[rp] = name
+        self.recent_calls.clear()
+        if is_scratch_path(rp):
+          body = str(args.get("content") or args.get("new_text") or "")
+          low_body = body.lower()
+          for ref in self.referenced_inputs:
+            if ref.lower() in low_body:
+              self.read_files.add(ref.lower())
+          if self._looks_like_input_read(body):
+            self.input_read_count += 1
+        else:
+          self.exec_after_last_write = False
     if name == "bash":
       cmd = str(args.get("command", ""))
       if "exit code 127" in result and any(
