@@ -1296,7 +1296,10 @@ class VerificationTracker:
           "HARD VERIFICATION FAILURE — required deliverable(s) are still missing or invalid. "
           "Do NOT write tutorial instructions for the user; execute tools (`write_file`, `bash`) yourself right now:\n"
           f"{bullet_list}\n\n"
-          f"{action_tail}"
+          f"{action_tail}\n"
+          "Before finishing, double-check that all numerical calculations were computed via Python "
+          "(not mental math) and that every engineering quantity carries explicit, consistent units "
+          "(e.g., kW/kVA, MPa/kPa, mm/m, N/kN)."
       )
 
     issues: list[str] = []
