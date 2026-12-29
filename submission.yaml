@@ -13,7 +13,7 @@
 # limitations under the License.
 
 name: local-model
-model_api: openai-compatible/qwen3:8b
+model_api: google-cloud/gemini-4-argon
 model_base_url: https://llm.example.org/v1
 install: >-
   uv venv --python 3.12 /opt/harness/venv
@@ -23,10 +23,10 @@ env:
   TOKEN_LIMIT_PARAM: "max_tokens"
   REASONING_EFFORT: "low"
   MAX_OUTPUT_TOKENS: "4096"
-  COMPACT_AT_TOKENS: "11500"
-  MAX_REASONING_CHARS: "8000"
+  COMPACT_AT_TOKENS: "9000"
+  MAX_REASONING_CHARS: "0"
   PER_CALL_TIMEOUT_SEC: "180"
   MAX_TURNS: "55"
   ENABLE_AUTO_RECON: "1"
   ENABLE_VERIFY_GATE: "1"
-  MAX_VERIFY_RETRIES: "3"
+  MAX_VERIFY_RETRIES: "8"

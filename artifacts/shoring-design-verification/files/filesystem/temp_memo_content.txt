@@ -1,0 +1,47 @@
+
+MEMORANDUM
+TO: Rachel Marlbeck
+FROM: A. Vance
+DATE: July 20, 2026
+SUBJECT: Verification of Shoring Design for Block B Plant-Room Excavation - Item 048
+
+
+1. Basis of Review and Audit
+The verification was conducted against Kesterline's revised shoring design ({DESIGN_SUBMITTAL}, referenced via letter {DESIGN_LETTER}). The review is governed by the need to maintain the integrity of permanent structures at Block B during the excavation process, as dictated by CB-DBM-001 Rev.2. The audit focused on the design's capacity to manage active subsurface conditions.
+Governing project records consulted include:
+*   Geotechnical Investigation Report PkgA Rev2: Confirms active groundwater (Piezometric head El. 738.0) and the presence of a high-permeability aquifer.
+*   Field Observation Report Excavation Groundwater: Confirms active and sustained groundwater ingress requiring active dewatering and groundwater control measures.
+*   Structural Design Basis Memorandum Rev.2: Stipulates the excavation boundaries and the necessity of temporary works compliant with project standards.
+*   Submittal Register (Item 31-SH-B): Documents the design progression from Rev.1 to Rev.2, specifically adapting to the observed groundwater conditions.
+
+
+
+2. Findings and Working
+The current design (Rev.2) incorporates provisions for active groundwater control and includes anchor testing requirements. However, the following critical prerequisites have not been sufficiently documented or tested within the project record:
+a) Groundwater Control Efficacy: There is no documented evidence (e.g., continuous piezometer logs, pump performance data) demonstrating that the proposed dewatering system is currently maintaining the required drawdown levels across the entire Block B excavation footprint. This is a required prerequisite for the shoring design's stability checks.
+b) Anchor Proof Testing: The finalization of the shoring system requires documented proof tests (e.g., load tests) of the permanent tie-back anchors. These tests are absent from the project record and must be completed before the shoring is accepted for construction.
+c) Geotechnical Interface: While the geotechnical report confirms site conditions, the current shoring design’s capacity is dependent on assumed soil strengths in the zone of influence, which cannot be verified without site-specific load testing results related to the shoring elements themselves.
+
+
+
+3. Disposition and Action Items
+The item is formally designated as **{VERDICT}**.
+*   **Checks Carried Forward:** The preliminary geometric layout and the method statement for shoring installation (as detailed in the design package) can be carried forward, provided the active requirements below are met.
+*   **Checks Not Carried Forward:** The design cannot be cleared for execution until the required field tests and operational data are provided, specifically proof of dewatering effectiveness and successful anchor load testing.
+*   **Impact on Permanent Work:** The successful completion and release of this shoring design is essential. The excavation, once completed under proper shoring, will free the Block B footprint for the commencement of permanent foundation and basement slab work, allowing progress toward the planned structural construction.
+*   **Required Prerequisite Actions:** Before the excavation can commence, the Contractor must produce:
+    1. Continuous daily monitoring records of groundwater levels and drawdown across the Block B site, confirming the performance of the dewatering system. (Responsible Party: Contractor)
+    2. Certified results of all permanent tie-back anchor load tests, confirming ultimate capacity adherence. (Responsible Party: Contractor/Specialist Consultant)
+*   **Excavation Start Date Implication:** The planned 08/10/2026 excavation start date is strictly conditional. It cannot proceed until both the groundwater control efficacy and the permanent anchor proof testing have been formally verified and accepted by Thelbridge.
+
+
+---
+Package A Register Response (Item 048)
+
+Register Entry (Item 048):
+*   Date: July 20, 2026
+*   Submitted by: A. Vance
+*   Status: NOT VERIFIED (Conditional/Pending Verification)
+*   Notes: Design pending completion of continuous groundwater monitoring and permanent anchor load tests. Excavation start conditional upon successful review of these prerequisites.
+
+    

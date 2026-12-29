@@ -1,0 +1,4 @@
+The deliverable `/filesystem/Thelbridge_Materials_Acceptance_Fill_Compaction_2026-0708.docx` was successfully created using the template and populated with the required findings. The script executed without errors, and the file now contains the structured acceptance record per Specification Section 31 20 00, Article 3.4.B.
+
+**Summary of deliverables:**
+- `/filesystem/Thelbridge_Materials_Acceptance_Fill_Compaction_2026-0708.docx`: Final materials acceptance record confirming compaction testing meets 95% of γd,max (118.6 pcf) per D1557, with all 19 field density tests (including Vantree Report SF-26-0708) passing requirements.
