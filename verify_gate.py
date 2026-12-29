@@ -6,6 +6,7 @@ import json
 import os
 import posixpath
 import re
+import time
 from typing import Any
 
 import taskbridge
@@ -13,6 +14,7 @@ import taskbridge
 ENABLE_AUTO_RECON = os.environ.get("ENABLE_AUTO_RECON", "1") == "1"
 ENABLE_VERIFY_GATE = os.environ.get("ENABLE_VERIFY_GATE", "1") == "1"
 MAX_VERIFY_RETRIES = int(os.environ.get("MAX_VERIFY_RETRIES", "3"))
+_TEMPLATE_FILES_CACHE: dict[str, list[str]] = {}
 
 TEXT_EXTS = {
     ".py", ".sh", ".md", ".txt", ".json", ".yaml", ".yml", ".csv", ".tex", ".m",
@@ -45,8 +47,8 @@ DELIVERABLE_RE = re.compile(
 )
 
 EXPLICIT_SAVE_RE = re.compile(
-    r"(?:save|write|deliver|output|create|submit|produce|record\s+as|memo\s+as)[^\n.]{0,90}?"
-    r"[`\"']?((?:/filesystem|/app/files)/[^\s`\"'(),;:]+\.(?:docx|xlsx|pdf|csv|json|md|dxf|txt|zip|py|ifc))[`\"']?",
+    r"(?:(?:save|write|deliver|output|create|submit|produce|export|store|place|record|issue|rename|finalize)(?:\s+[A-Za-z0-9_-]+){0,5}\s+(?:as|to|at|in|into|named|called)|memo\s+of\s+record\s*(?:as|:)?|deliverable\s*:)\s*"
+    r"[`\"']?((?:(?:/filesystem|/app/files)/)?(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?:docx|xlsx|pdf|csv|json|md|dxf|txt|zip|py|ifc))[`\"']?",
     re.I,
 )
 
@@ -59,6 +61,7 @@ DELIVERABLE_MEMBER_RE = re.compile(
 GENERIC_ROOTS = {"/filesystem", "/app", "/app/files", "/"}
 RESERVED_SUBDIRS = {"output", "submission", "project", "templates", "library", "tmp"}
 INPUT_PATH_PREFIXES = ("project/", "templates/", "specs/", "vendor_data/", "library/", "15_model/", "inputs/", "data/")
+_TASK_MD_CACHE: dict[str, str] = {}
 
 
 def detect_project_root(instruction: str, workdir: str) -> str:
@@ -96,11 +99,26 @@ def extract_expected_deliverables(instruction: str, workdir: str) -> list[str]:
   for m in EXPLICIT_SAVE_RE.finditer(instruction or ""):
     raw = posixpath.normpath(m.group(1).strip())
     low = raw.lower()
+    if "template" in low or "/archive/" in low or low.startswith(INPUT_PATH_PREFIXES):
+      continue
+    resolved = raw if raw.startswith("/") else posixpath.normpath(posixpath.join(project_root, raw))
+    if resolved not in seen:
+      seen.add(resolved)
+      raw_paths.append(resolved)
+
+  for m in re.finditer(
+      r"(?:saved?\s+(?:it\s+)?as|write\s+(?:it\s+)?to|output\s+(?:it\s+)?to)\s+[`\"']?([A-Za-z0-9_./-]+\.(?:docx|xlsx|pdf|csv|md|txt|json|zip|py|html))[`\"']?",
+      instruction or "",
+      re.I,
+  ):
+    raw = posixpath.normpath(m.group(1).strip().rstrip(".,;:)"))
+    low = raw.lower()
     if "template" in low or "/archive/" in low:
       continue
-    if raw not in seen:
-      seen.add(raw)
-      raw_paths.append(raw)
+    resolved = raw if raw.startswith("/") else posixpath.normpath(posixpath.join(project_root, raw))
+    if resolved not in seen:
+      seen.add(resolved)
+      raw_paths.append(resolved)
 
   scoped_suffixes = {
       "/".join(p.split("/")[-2:])
@@ -118,43 +136,69 @@ def extract_expected_deliverables(instruction: str, workdir: str) -> list[str]:
 
 
 def extract_zip_expected_members(instruction: str) -> list[str]:
-  """Extracts required member filenames from the ## Deliverable(s) section across headers, bullets, tables, and prose."""
+  """Extracts required member filenames across all deliverable/submission/packaging headings."""
   if not instruction:
     return []
-  m = re.search(r"^##\s+Deliverables?\b(.*)$", instruction, re.I | re.M | re.S)
-  if not m:
+  head_re = re.compile(
+      r"^#{1,3}\s+(?:(?:Part\s+\d+\s*[—–-]\s*)?(?:Benchmark\s+|Required\s+|Expected\s+)?"
+      r"(?:Deliverables?|Deliverable\s+(?:schema|format)|Submission(?:\s+requirements?)?|Outputs?|Package\s+Contents)"
+      r"|What\s+(?:you\s+must|to)\s+deliver|Packaging\s+your\s+deliverable)\b.*$",
+      re.I | re.M,
+  )
+  sections: list[str] = []
+  for m in head_re.finditer(instruction):
+    body = instruction[m.end():]
+    next_h = re.search(r"^#{1,2}\s+", body, re.M)
+    sections.append(body[: next_h.start()] if next_h else body)
+  zip_lead_re = re.compile(
+      r'^[^\n]{0,140}\.zip`?[^\n]{0,60}\b(?:containing|contains|including|with\s+the\s+following)\b.*$',
+      re.I | re.M,
+  )
+  for m in zip_lead_re.finditer(instruction):
+    blk, started = [], False
+    for ln in instruction[m.end():].splitlines():
+      s = ln.strip()
+      if not s:
+        if started: break
+        continue
+      if re.match(r'^#{1,3}\s+', s): break
+      if re.match(r'^(?:[-*+]\s+|\d+\.\s+|\*\*\d+\.)', s):
+        started = True
+        blk.append(ln)
+      elif started and (ln.startswith('  ') or ln.startswith('\t')):
+        continue
+      else:
+        break
+    if blk:
+      sections.append('\n'.join(blk))
+  if not sections:
     return []
-  body = m.group(1)
-  next_h2 = re.search(r"^##\s+", body, re.M)
-  section = body[: next_h2.start()] if next_h2 else body
 
   members: list[str] = []
   seen: set[str] = set()
-  for line in section.splitlines():
-    stripped = line.strip()
-    if not stripped:
-      continue
-    # Only scan structural deliverable lines (headings, list items, table rows, or lines with backticked filenames)
-    is_struct = bool(re.match(r"^(?:#{2,4}\s+|[-*]\s+|\d+\.\s+|\|)", stripped)) or ("`" in stripped)
-    if not is_struct:
-      continue
-    low_line = stripped.lower()
-    for match in DELIVERABLE_MEMBER_RE.finditer(stripped):
-      fname = match.group(1).strip()
-      low = fname.lower()
-      if low.endswith(".zip") or "template" in low or low in ("task.md", "instruction.md", "readme.md"):
+  for section in sections:
+    for line in section.splitlines():
+      stripped = line.strip()
+      if not stripped:
         continue
-      # Skip references to input directories immediately preceding the match
-      prefix = low_line[max(0, match.start() - 32): match.start()]
-      if any(ip in prefix for ip in INPUT_PATH_PREFIXES) or "from `" in prefix or "in `templates" in prefix:
+      is_struct = bool(re.match(r"^(?:#{2,4}\s+|[-*]\s+|\d+\.\s+|\*\*\d+\.|\|)", stripped)) or ("`" in stripped)
+      if not is_struct:
         continue
-      # Ignore example/reference filenames mentioned only inside parentheses
-      if "(" in stripped[:match.start()] and ")" not in stripped[stripped.rfind("(", 0, match.start()):match.start()]:
-        if "e.g." in low_line[:match.start()] or "from " in prefix:
+      low_line = stripped.lower()
+      for match in DELIVERABLE_MEMBER_RE.finditer(stripped):
+        fname = match.group(1).strip()
+        low = fname.lower()
+        if low.endswith(".zip") or "template" in low or low in ("task.md", "instruction.md", "readme.md"):
           continue
-      if fname not in seen:
-        seen.add(fname)
-        members.append(fname)
+        prefix = low_line[max(0, match.start() - 32): match.start()]
+        if any(ip in prefix for ip in INPUT_PATH_PREFIXES) or "from `" in prefix or "in `templates" in prefix:
+          continue
+        if "(" in stripped[:match.start()] and ")" not in stripped[stripped.rfind("(", 0, match.start()):match.start()]:
+          if "e.g." in low_line[:match.start()] or "from " in prefix:
+            continue
+        if fname not in seen:
+          seen.add(fname)
+          members.append(fname)
   return members
 
 
@@ -241,7 +285,7 @@ async def extract_binary_doc(session: taskbridge.Session, path: str) -> str | No
       "        if any(v is not None and str(v).strip() != '' for v in vals):\n"
       "          while vals and vals[-1] is None:\n"
       "            vals.pop()\n"
-      "          out.append(f'R{r_idx}: ' + ' | '.join('' if v is None else str(v)[:80] for v in vals[:16]))\n"
+      "          out.append(f'R{r_idx}: ' + ' | '.join('' if v is None else str(v).replace('\\n', ' ')[:400] for v in vals[:24]))\n"
       "          shown += 1\n"
       "          if shown >= 80:\n"
       "            out.append('... (sheet truncated at 80 non-empty rows; inspect full sheet with openpyxl)')\n"
@@ -316,9 +360,13 @@ async def recon_workspace(
   if not ENABLE_AUTO_RECON:
     return "", {}, 0, []
 
+  project_root = detect_project_root(session.instruction, session.workdir)
+  project_root_json = json.dumps(project_root)
+
   cmd = (
       "python3 - <<'PY'\n"
       "import importlib.util, json, os, shutil, sys\n"
+      f"project_root = {project_root_json}\n"
       "roots = [os.getcwd(), '/app/files', '/filesystem']\n"
       "seen, files, stubs, tmpl_schemas = set(), [], {}, {}\n"
       "for r in roots:\n"
@@ -374,10 +422,18 @@ async def recon_workspace(
       "        tmpl_schemas[p] = sheets\n"
       "      except Exception as e:\n"
       "        tmpl_schemas[p] = {'error': str(e)}\n"
+      "task_md = ''\n"
+      "tmd_path = os.path.join(project_root, 'task.md')\n"
+      "if os.path.isfile(tmd_path):\n"
+      "  try:\n"
+      "    task_md = open(tmd_path, 'r', errors='ignore').read()[:12000]\n"
+      "  except OSError:\n"
+      "    pass\n"
       "print(json.dumps({\n"
       "  'cwd': os.getcwd(), 'python': sys.executable,\n"
       "  'files': files[:70], 'total': len(files), 'stubs': stubs,\n"
       "  'pkgs': pkgs, 'bins': bins, 'tmpl_schemas': tmpl_schemas,\n"
+      "  'task_md': task_md,\n"
       "}))\n"
       "PY"
   )
@@ -393,9 +449,13 @@ async def recon_workspace(
   pkgs: list[str] = data.get("pkgs", [])
   bins: list[str] = data.get("bins", [])
   tmpl_schemas: dict[str, Any] = data.get("tmpl_schemas", {})
-  project_root = detect_project_root(session.instruction, session.workdir)
-  expected = extract_expected_deliverables(session.instruction, session.workdir)
-  zip_members = extract_zip_expected_members(session.instruction)
+  task_md: str = data.get("task_md", "") or ""
+  if task_md:
+    _TASK_MD_CACHE[project_root] = task_md
+  _TEMPLATE_FILES_CACHE[project_root] = [p for p, _ in data.get("files", []) if "/templates/" in p.lower()]
+  combined_instr = (session.instruction or "") + ("\n\n" + task_md if task_md else "")
+  expected = extract_expected_deliverables(combined_instr, session.workdir)
+  zip_members = extract_zip_expected_members(combined_instr)
   if total == 0:
     return "", stubs, 0, pkgs
 
@@ -411,6 +471,11 @@ async def recon_workspace(
       "  4. CLEAN ZIP PACKAGING: Build `.zip` deliverables in `'w'` mode using Python `zipfile.ZipFile(out_path, 'w')` with `zf.write(src, arcname=os.path.basename(src))`. After ANY edit to a deliverable file, you MUST re-run your zip script so `output/submission.zip` contains the updated file!",
       "  5. STRICT ENGINEERING VERDICTS (NO HEDGING): Never conclude ACCEPTED, APPROVED, or COMPLIANT if ANY governing specification requirement, required test method or standard, RFI/submittal condition, or physical/code constraint is missing, substituted, or contradicted by the project record. Explicitly state REJECTED / NOT ACCEPTED, name each invalid contractor assumption or missing prerequisite, and verify your Conclusion strictly matches your Findings.",
   ]
+  tmpl_files = [p for p, _ in data.get("files", []) if "/templates/" in p.lower()]
+  if tmpl_files:
+    lines.append("\n[Exact Starter Template Paths — load these exact paths, never guess shorter names]")
+    for tf in tmpl_files:
+      lines.append(f"  * {tf}")
   if tmpl_schemas:
     lines.append("\n[Template Workbook Schemas — preserve exact sheet names & header rows]")
     for tpath, sheets in tmpl_schemas.items():
@@ -433,6 +498,9 @@ async def recon_workspace(
           else ""
       )
       lines.append(f"  * {sp}{note}")
+  if task_md and len(session.instruction or "") < 2000:
+    lines.append("\n[Project task.md excerpt — read full task.md if truncated]")
+    lines.append(task_md[:3000])
   if expected:
     lines.append("Final graded deliverable path(s) (populate AFTER Phase 1 input extraction):")
     for ep in expected:
@@ -440,6 +508,35 @@ async def recon_workspace(
     if zip_members and any(ep.endswith(".zip") for ep in expected):
       lines.append(f"Required files at root of zip: {', '.join(zip_members)}")
   return "\n".join(lines), stubs, total, pkgs
+
+
+def _check_ifc_and_json(root: str, issues: list[str]) -> None:
+  import json, os, subprocess, tempfile
+  out = os.path.join(root, "output")
+  if not os.path.isdir(out):
+    return
+  for fn in sorted(os.listdir(out)):
+    if fn.lower().endswith(".json"):
+      raw = open(os.path.join(out, fn), encoding="utf-8", errors="replace").read().strip()
+      if raw in ("", "{}", "[]", "null"):
+        issues.append(f"JSON deliverable `output/{fn}` is empty (`{raw or 'empty'}`). Populate all required fields.")
+  sol = os.path.join(out, "solution.py") if os.path.isfile(os.path.join(out, "solution.py")) else os.path.join(root, "solution.py")
+  if os.path.isfile(sol):
+    with tempfile.NamedTemporaryFile(suffix=".ifc", delete=False) as tf:
+      tmp = tf.name
+    try:
+      p = subprocess.run(["python3", sol, tmp], cwd=root, capture_output=True, text=True, timeout=30)
+      if p.returncode != 0:
+        issues.append(f"`solution.py` crashed on execution: {(p.stderr or p.stdout).strip()[-400:]}")
+      else:
+        ifc = tmp if os.path.getsize(tmp) > 0 else os.path.join(out, "model.ifc")
+        if os.path.isfile(ifc) and os.path.getsize(ifc) > 0:
+          c = subprocess.run(["python3", "-c", "import sys, ifcopenshell, ifcopenshell.validate; f=ifcopenshell.open(sys.argv[1]); assert f.by_type('IfcProject'), 'Missing IfcProject'; assert f.by_type('IfcBuilding'), 'Missing IfcBuilding (must aggregate IfcBuilding under IfcSite/IfcProject)'; lg=ifcopenshell.validate.json_logger(); ifcopenshell.validate.validate(f, lg); assert not lg.statements, f'IFC4 EXPRESS violations: {lg.statements[:3]}'", ifc], capture_output=True, text=True, timeout=15)
+          if c.returncode != 0:
+            issues.append(f"Generated `.ifc` failed `ifcopenshell.open()` validation: {(c.stderr or c.stdout).strip()[-300:]}")
+    finally:
+      if os.path.exists(tmp):
+        os.remove(tmp)
 
 
 class VerificationTracker:
@@ -457,18 +554,35 @@ class VerificationTracker:
     self.workspace_file_count = workspace_file_count
     self.available_pkgs = available_pkgs or []
     self.project_root = detect_project_root(session.instruction, session.workdir)
+    task_md = _TASK_MD_CACHE.get(self.project_root, "")
+    self.combined_instruction = (session.instruction or "") + ("\n\n" + task_md if task_md else "")
     self.expected_deliverables = extract_expected_deliverables(
-        session.instruction, session.workdir
+        self.combined_instruction, session.workdir
     )
-    self.expected_zip_members = extract_zip_expected_members(session.instruction)
+    self.expected_zip_members = extract_zip_expected_members(self.combined_instruction)
+    if self.expected_zip_members and not any(p.lower().endswith(".zip") for p in self.expected_deliverables):
+      seen_d = set(self.expected_deliverables)
+      for mem in self.expected_zip_members:
+        cand = mem if mem.startswith("/") else posixpath.normpath(posixpath.join(self.project_root, mem))
+        if cand not in seen_d:
+          seen_d.add(cand)
+          self.expected_deliverables.append(cand)
     self.written_files: dict[str, str] = {}
     self.read_files: set[str] = set()
     self.read_counts: dict[str, int] = {}
     self.read_or_exec_count = 0
     self.input_read_count = 0
+    self.has_mcp_tools = False
+    self.mcp_call_count = 0
+    self.mcp_called_tools: list[str] = []
+    self._built_once = False
+    self._stale_inputs: list[str] = []
     deliv_and_members = list(self.expected_deliverables) + list(self.expected_zip_members)
-    self.referenced_inputs = extract_referenced_inputs(session.instruction, deliv_and_members)
+    self.referenced_inputs = extract_referenced_inputs(self.combined_instruction, deliv_and_members)
     self.exec_after_last_write = False
+    self.last_scratch_py_unrun: str | None = None
+    self.template_files: list[str] = list(_TEMPLATE_FILES_CACHE.get(self.project_root, []))
+    self.started_at = time.time()
     self.retries = 0
     self.recent_calls: list[tuple[str, str]] = []
     self._last_resolved_path: str | None = None
@@ -526,11 +640,9 @@ class VerificationTracker:
     self._last_resolved_path = resolved_path
     if name in ("read_file", "bash"):
       self.read_or_exec_count += 1
-    if name == "read_file" and resolved_path:
-      base = posixpath.basename(resolved_path).lower()
-      self.read_files.add(base)
-      if not is_scratch_path(resolved_path) and "/output/" not in resolved_path and base != "task.md":
-        self.input_read_count += 1
+    if name in ("write_file", "edit_file") and resolved_path and not is_scratch_path(resolved_path):
+      self._built_once = True
+      self._stale_inputs.clear()
     if name not in ("write_file", "edit_file"):
       self.recent_calls.append(self._signature(name, args))
       if len(self.recent_calls) > 20:
@@ -551,14 +663,26 @@ class VerificationTracker:
             )
         ):
           self.exec_after_last_write = True
+        if (not self._looks_like_input_read(cmd)) and any(
+            k in low_cmd for k in ("python", "zip ", "tar ", "libreoffice", "soffice", "pandoc", "cp ", "mv ", " > ")
+        ):  # fix5b: mark deliverable build
+          self._built_once = True
+          self._stale_inputs.clear()
 
   def annotate_result(self, name: str, args: dict[str, Any], result: str) -> str:
+    if name == "bash" and "ModuleNotFoundError" in (result or ""):
+      result = (result or "") + "\n[HINT: Use `python3` with stdlib `csv`/`json`/`zipfile`, `openpyxl`, `ezdxf`, and `docx` (import python-docx as `import docx`). `pandas` is NOT installed — use stdlib `csv` or `openpyxl` instead.]"
     hints: list[str] = []
     if name == "read_file" and self._last_resolved_path:
       low_res = result.lower()
       if not any(e in low_res for e in ("error: file not found", "no such file", "error: could not read")):
         base = posixpath.basename(self._last_resolved_path).lower()
+        self.read_files.add(base)
         self.read_counts[base] = self.read_counts.get(base, 0) + 1
+        if not is_scratch_path(self._last_resolved_path) and "/output/" not in self._last_resolved_path and base != "task.md":
+          self.input_read_count += 1
+          if self._built_once and base not in self._stale_inputs:
+            self._stale_inputs.append(base)
     if name in ("write_file", "edit_file"):
       is_err = result.lstrip().startswith(("error:", "ERROR:"))
       if is_err:
@@ -582,10 +706,33 @@ class VerificationTracker:
               self.read_files.add(ref.lower())
           if self._looks_like_input_read(body):
             self.input_read_count += 1
+          if rp.endswith(".py"):
+            self.last_scratch_py_unrun = rp
         else:
           self.exec_after_last_write = False
     if name == "bash":
       cmd = str(args.get("command", ""))
+      if (
+          self.last_scratch_py_unrun
+          and (
+              self.last_scratch_py_unrun in cmd
+              or posixpath.basename(self.last_scratch_py_unrun) in cmd
+          )
+          and not re.search(r"exit[_ ]code[:=\s]+[1-9]", result, re.I)
+          and "Traceback (most recent call last):" not in result
+          and "SyntaxError:" not in result
+          and "IndentationError:" not in result
+      ):
+        self.last_scratch_py_unrun = None
+      if re.search(
+          r"(?:echo|printf|cat)\b[^\n]*>\s*['\"]?[^\s'\"]+\.(?:docx|xlsx|pdf|zip)\b",
+          cmd,
+          re.I,
+      ):
+        hints.append(
+            "[TOOL HINT] NEVER create `.docx`, `.xlsx`, `.pdf`, or `.zip` files with `echo`/`printf`/`cat` redirection "
+            "(that creates a corrupt plain-text file). Write a Python script to `/tmp/work.py` using `python-docx`/`openpyxl`/`zipfile` and run `python3 /tmp/work.py`."
+        )
       if "exit code 127" in result and any(
           t in result for t in ("write_file", "edit_file", "read_file")
       ):
@@ -593,6 +740,10 @@ class VerificationTracker:
             "[TOOL HINT] `write_file`, `edit_file`, and `read_file` are built-in function tools, "
             "NOT bash commands. Call them directly as tool calls (`read_file` also natively reads .pdf, .docx, .xlsx, and .dxf)."
         )
+      if "doesn't have the following attributes: GlobalId" in result:
+        hints.append("[TOOL HINT] In IFC4 (`ifcopenshell`), ONLY `IfcRoot` subtypes (`IfcProject`, `IfcSite`, `IfcBuilding`, `IfcBuildingStorey`, `IfcPipeSegment`, `IfcDuctSegment`, `IfcRel*`) accept `GlobalId`. Never pass `GlobalId` to `IfcPerson`, `IfcOrganization`, `IfcOwnerHistory`, `IfcCartesianPoint`, or `IfcPolyLoop`.")
+      if "IfcPolyLoop" in result and "Pts" in result:
+        hints.append("[TOOL HINT] In IFC4 (`ifcopenshell`), `IfcPolyLoop` uses `Polygon=[p1, p2, ...]` — NOT `Pts`. Validate with `ifcopenshell.open(...)`.")
       if "ModuleNotFoundError" in result:
         pkg_list = ", ".join(self.available_pkgs) if self.available_pkgs else "standard library only"
         hints.append(
@@ -605,8 +756,8 @@ class VerificationTracker:
           or ("python3 -c" in cmd and any(err in result for err in ("SyntaxError:", "NameError:", "IndentationError:")))
       ):
         hints.append(
-            "[TOOL HINT] STOP using `python3 -c` one-liners with nested quotes or `with`/`for` blocks. "
-            "Use `write_file` to save a clean script to `/tmp/work.py` and run `python3 /tmp/work.py`."
+            "[TOOL HINT] STOP writing Python via `python3 -c` or bash `echo '...' > /tmp/work.py` (shell quoting breaks parentheses/quotes). "
+            "Use the `write_file` tool directly to save `/tmp/work.py` and run `python3 /tmp/work.py`."
         )
       if "ezdxf" in result or "ezdxf" in cmd:
         if "'str' object has no attribute 'readline'" in result:
@@ -637,6 +788,21 @@ class VerificationTracker:
         hints.append(
             "[TOOL HINT] That file is NOT an Excel workbook (likely a `.pdf`). Do NOT use `pd.read_excel()` on `.pdf` files — call `read_file` directly on the `.pdf` path to extract its text."
         )
+      if "ModuleNotFoundError" in result:
+        hints.append(
+            "[TOOL HINT] That third-party Python package is NOT installed in this container. "
+            "Rewrite the script using Python stdlib (`csv`, `json`, `math`, `collections`, `zipfile`) "
+            "or packages listed as available in Workspace Reconnaissance (e.g., `openpyxl`, `ezdxf`, `PIL`) — do NOT retry importing the missing package."
+        )
+      if "Cannot convert" in result and "to Excel" in result:
+        hints.append(
+            "[TOOL HINT] `openpyxl` cannot write a Python list/dict/tuple into a single cell (commonly caused by passing a list-of-lists to `ws.append()` or placing a list inside a row). "
+            "Convert every cell value to a scalar `str`/`int`/`float`/`None` and append one 1-D row at a time (`for row in rows: ws.append(row)`)."
+        )
+      if "ParserError" in result or "Error tokenizing data" in result:
+        hints.append(
+            "[TOOL HINT] That CSV has `#` metadata comment lines at the top. Read it with `pd.read_csv(path, comment='#')` (or filter lines starting with `#` in `csv.reader`) instead of `on_bad_lines='skip'`."
+        )
       if "FileNotFoundError" in result and "zipfile" not in result:
         hints.append(
             "[TOOL HINT] Exact filename/extension not found. Check the exact file list from Workspace Reconnaissance (for example `.pdf` vs `.xlsx`) and call `read_file` on the exact path."
@@ -663,20 +829,35 @@ class VerificationTracker:
 
   async def missing_deliverables(self) -> list[str]:
     """Checks expected deliverables, zip root layout, duplicate/dummy entries, stale loose files, and Excel schema/rows."""
-    if not self.expected_deliverables:
-      return []
     paths_json = json.dumps(self.expected_deliverables)
     members_json = json.dumps(self.expected_zip_members)
     project_root_json = json.dumps(self.project_root)
-    want_root = "at its root" in (self.session.instruction or "").lower()
+    low_instr = (self.combined_instruction or "").lower()
+    want_root = "at its root" in low_instr
+    want_output_dir = ("output/" in low_instr or "submission/" in low_instr or "word memo" in low_instr)
+    want_word_memo = ("word memo" in low_instr or "as a word" in low_instr or "word document" in low_instr)
+    started_at = self.started_at
     cmd = (
         "python3 - <<'PY'\n"
-        "import io, json, os, re, zipfile\n"
+        "import csv, io, json, os, re, zipfile\n"
         f"paths = {paths_json}\n"
         f"expected_members = {members_json}\n"
         f"project_root = {project_root_json}\n"
         f"want_root = {want_root!r}\n"
+        f"want_output_dir = {want_output_dir!r}\n"
+        f"want_word_memo = {want_word_memo!r}\n"
+        f"started_at = {started_at!r}\n"
         "issues = []\n"
+        "tmpl_bytes = {}\n"
+        "tdir_all = os.path.join(project_root, 'templates')\n"
+        "if os.path.isdir(tdir_all):\n"
+        "  for tfn in os.listdir(tdir_all):\n"
+        "    tp = os.path.join(tdir_all, tfn)\n"
+        "    if os.path.isfile(tp) and os.path.getsize(tp) < 500000:\n"
+        "      try:\n"
+        "        tmpl_bytes[tfn.lower()] = open(tp, 'rb').read()\n"
+        "      except OSError:\n"
+        "        pass\n"
         "try:\n"
         "  import openpyxl\n"
         "except ImportError:\n"
@@ -692,6 +873,44 @@ class VerificationTracker:
         "      return os.path.join(tdir, fn)\n"
         "  return None\n"
         "\n"
+        'def validate_register_rows(label, rows, in_zip=None):\n'
+        "  rows = [r for r in rows if any(str(c or '').strip() for c in r)]" "\n"
+        '  rezip_note = f\' IMPORTANT: After updating `{label}`, re-create `{in_zip}` in write mode ("w").\' if in_zip else \'\'\n'
+        "  if rows and re.match(r'^(?:[A-Z]{1,3}[-_]?\\d{1,4}|\\d+)$', str(rows[0][0] or '').strip()):\n"
+        "    issues.append(f'Constraint register `{label}` is missing a header row (row 1 starts with data ID `{rows[0][0]}`). Add the exact column header row from task.md in row 1.{rezip_note}')\n"
+        '  data_rows = rows[1:] if len(rows) > 1 else []\n'
+        '  is_disp = "disposition" in str(label).lower()\n'
+        '  reg_kind = "Disposition register" if is_disp else "Constraint register"\n'
+        '  if len(data_rows) < 6:\n'
+        "    issues.append(f'{reg_kind} `{label}` has only {len(data_rows)} data row(s). Extract ALL required rows from the project source documents. Edit your existing build script in place — do NOT drop any other deliverables!{rezip_note}')" "\n"
+        '    return\n'
+        "  blank_ids = sum(1 for r in data_rows if not str(r[0] if r else '').strip())\n"
+        "  uniq_rows = len({tuple(str(c or '').strip() for c in r) for r in data_rows})\n"
+        '  if blank_ids > 0 or (len(data_rows) >= 4 and uniq_rows <= 2):\n'
+        "    issues.append(f'{reg_kind} `{label}` has {blank_ids} row(s) with blank column-1 ID and only {uniq_rows} unique row(s) out of {len(data_rows)} (stub/broken parser output). Populate real IDs and values parsed from the source files!{rezip_note}')" "\n"
+        '    return\n'
+        '  if is_disp:\n'
+        '    return\n'
+        "  hdr = [str(c or '').strip().lower() for c in rows[0]]" "\n"
+        "  doc_idx = next((i for i, h in enumerate(hdr) if any(k in h for k in ('doc', 'source', 'authority'))), None)" "\n"
+        "  clause_idx = next((i for i, h in enumerate(hdr) if any(k in h for k in ('clause', 'section', 'ref'))), None)" "\n"
+        '  missing_cite, bad_brief, bad_superseded = 0, False, False\n'
+        '  for r in data_rows:\n'
+        "    doc_v = str(r[doc_idx]).strip() if (doc_idx is not None and doc_idx < len(r) and r[doc_idx] is not None) else ''" "\n"
+        "    cls_v = str(r[clause_idx]).strip() if (clause_idx is not None and clause_idx < len(r) and r[clause_idx] is not None) else ''" "\n"
+        '    if (doc_idx is not None and not doc_v) or (clause_idx is not None and not cls_v):\n'
+        '      missing_cite += 1\n'
+        '    dl = doc_v.lower()\n'
+        "    if any(k in dl for k in ('instruction.md', 'task.md', 'task brief', 'prompt')):" "\n"
+        '      bad_brief = True\n'
+        "    if any(k in dl for k in ('superseded', 'cancelled', 'withdrawn', 'obsolete', 'non-adopted', 'not adopted')):" "\n"
+        '      bad_superseded = True\n'
+        '  if missing_cite > max(1, len(data_rows) // 5):\n'
+        "    issues.append(f'Constraint register `{label}` has {missing_cite} row(s) missing document or clause citations. Cite an adopted project document and exact clause/table on every row.{rezip_note}')" "\n"
+        '  if bad_brief:\n'
+        "    issues.append(f'Constraint register `{label}` cites the task prompt instead of actual project standards/specifications.{rezip_note}')" "\n"
+        '  if bad_superseded:\n'
+        "    issues.append(f'Constraint register `{label}` cites a superseded/cancelled/non-adopted document in its document column — this causes an automatic register-family forfeit! Remove rejected documents from the register and record them only in your narrative memo (MOP.md / basis.md).{rezip_note}')" "\n"
         "def validate_xlsx(label, raw_bytes, in_zip=None):\n"
         "  if openpyxl is None:\n"
         "    return\n"
@@ -706,8 +925,7 @@ class VerificationTracker:
         "    try:\n"
         "      twb = openpyxl.load_workbook(tpath, data_only=False)\n"
         "      missing_sheets = [s for s in twb.sheetnames if s not in wb.sheetnames]\n"
-        "      if missing_sheets:\n"
-        "        issues.append(f'Excel `{label}` is missing template sheet(s): {missing_sheets}.{rezip_note}')\n"
+        "      sheet_errs = []\n"
         "      for sn in twb.sheetnames:\n"
         "        if sn not in wb.sheetnames:\n"
         "          continue\n"
@@ -721,22 +939,30 @@ class VerificationTracker:
         "        if hdr_row is not None:\n"
         "          got_row = [str(v).strip() for v in next(ws.iter_rows(min_row=hdr_row, max_row=hdr_row, values_only=True), []) if v is not None and str(v).strip()]\n"
         "          missing_cols = [c for c in tmpl_hdr[:6] if c not in got_row]\n"
-        "          if missing_cols:\n"
-        "            issues.append(f'Excel `{label}` sheet `{sn}` row {hdr_row} is missing template header columns {missing_cols} (got {got_row[:8]}).{rezip_note}')\n"
-        "          data_rows = 0\n"
-        "          for row in ws.iter_rows(min_row=hdr_row + 1, values_only=True):\n"
-        "            non_empty = [v for v in row if v is not None and str(v).strip() != '']\n"
-        "            if len(non_empty) >= 2:\n"
-        "              data_rows += 1\n"
-        "          if data_rows == 0:\n"
-        "            issues.append(f'Excel `{label}` (inside `{in_zip}`)' if in_zip else f'Excel `{label}`')\n"
-        "            issues[-1] += f' sheet `{sn}` has 0 populated data rows below header row {hdr_row}. Populate it with real computed values from the project documents.{rezip_note}'\n"
+        "          data_rows = sum(1 for row in ws.iter_rows(min_row=hdr_row + 1, values_only=True) if sum(1 for v in row if v is not None and str(v).strip() != '') >= 2)\n"
+        "          if missing_cols or data_rows == 0:\n"
+        "            tags = []\n"
+        "            if missing_cols: tags.append(f'missing_hdrs={missing_cols}')\n"
+        "            if data_rows == 0: tags.append('data_rows=0')\n"
+        "            tag_s = ', '.join(tags)\n"
+        "            sheet_errs.append(f'{sn}({tag_s}; cols={tmpl_hdr[:8]})')\n"
+        "      if missing_sheets or sheet_errs:\n"
+        "        loc = f'`{label}` (inside `{in_zip}`)' if in_zip else f'`{label}`'\n"
+        "        parts = []\n"
+        "        if missing_sheets: parts.append(f'missing sheets {missing_sheets}')\n"
+        "        if sheet_errs: parts.append('populate sheets: ' + '; '.join(sheet_errs))\n"
+        "        tail = f' Then rebuild `{in_zip}` in write mode (w).' if in_zip else ''\n"
+        "        issues.append(f'Excel {loc} failed template check — load `{tpath}` via openpyxl.load_workbook({tpath!r}), keep row 1 headers, and fill real computed rows below row 1: ' + ' | '.join(parts) + tail)\n"
         "    except Exception:\n"
         "      pass\n"
         "  else:\n"
         "    total_rows = sum(1 for sn in wb.sheetnames for r in wb[sn].iter_rows(values_only=True) if any(v is not None for v in r))\n"
         "    if total_rows < 2:\n"
         "      issues.append(f'Excel `{label}` has fewer than 2 non-empty rows.{rezip_note}')\n"
+        '  for sn in wb.sheetnames:\n'
+        "    if 'register' in label.lower() or 'register' in sn.lower():" "\n"
+        "      if tpath and sum(1 for r in wb[sn].iter_rows(values_only=True) if any(v is not None and str(v).strip() for v in r)) < 16: issues.append(f'Excel `{label}` sheet `{sn}` is incomplete (fewer than 15 requirement rows). Extract and populate ALL requirements from the project criteria/RFP/standards.{rezip_note}')\n"
+        "      validate_register_rows(f'{label}:{sn}', [list(r) for r in wb[sn].iter_rows(values_only=True)], in_zip=in_zip)" "\n"
         "\n"
         "def validate_docx(label, raw_bytes):\n"
         "  try:\n"
@@ -756,17 +982,71 @@ class VerificationTracker:
         "  if m:\n"
         "    issues.append(f'DOCX `{label}` still contains template placeholder text (`{m.group(0)}`). Replace every placeholder with real values.')\n"
         "\n"
-        "for p in paths:\n"
-        "  if not os.path.isfile(p):\n"
-        "    issues.append(f'Required deliverable `{p}` does not exist yet. Create it at this exact path.')\n"
+        "def validate_ifc(label, raw_bytes, in_zip=None):\n"
+        "  rezip_note = f' Re-create `{in_zip}` in write mode (w) after fixing.' if in_zip else ''\n"
+        "  txt = raw_bytes.decode('utf-8', 'replace').strip()\n"
+        "  up = txt.upper()\n"
+        "  if not up.startswith('ISO-10303-21;') or 'HEADER;' not in up or 'DATA;' not in up or 'END-ISO-10303-21;' not in up:\n"
+        "    issues.append(f'IFC `{label}` is NOT valid ISO-10303-21 STEP text ({len(raw_bytes)} bytes). NEVER write English prose into a `.ifc` file! Generate real STEP text starting with `ISO-10303-21;` (read `docs/example.ifc` if present or generate with `ifcopenshell`).{rezip_note}')\n"
+        "    return\n"
+        "  if not re.search(r'#\\d+\\s*=\\s*IFCPROJECT\\s*\\(', up) or not re.search(r'#\\d+\\s*=\\s*IFCBUILDING\\s*\\(', up):\n"
+        "    issues.append(f'IFC `{label}` is missing real STEP entity definitions (`#n=IFCPROJECT(...)` and `#n=IFCBUILDING(...)`). Read `docs/example.ifc` if present and write complete IFC4 STEP entities for all required buildings/geometry.{rezip_note}')\n"
+        "    return\n"
+        "  try:\n"
+        "    import ifcopenshell\n"
+        "    if not in_zip and os.path.isfile(label):\n"
+        "      m = ifcopenshell.open(label)\n"
+        "    elif hasattr(ifcopenshell.file, 'from_string'):\n"
+        "      m = ifcopenshell.file.from_string(txt)\n"
+        "    else:\n"
+        "      m = None\n"
+        "    if m is not None and (not m.by_type('IfcProject') or not m.by_type('IfcBuilding')):\n"
+        "      issues.append(f'IFC `{label}` parsed with ifcopenshell but is missing IfcProject or IfcBuilding entities.{rezip_note}')\n"
+        "  except ImportError:\n"
+        "    pass\n"
+        "  except Exception as e:\n"
+        "    issues.append(f'IFC `{label}` failed ifcopenshell parse check: {e}.{rezip_note}')\n"
+        "\n"
+        'for p in paths:\n'
+        '  actual_p = p\n'
+        '  if not os.path.isfile(actual_p):\n'
+        '    target_base = os.path.basename(p).lower()\n'
+        '    for dp, dns, fns in os.walk(project_root):\n'
+        "      dns[:] = [d for d in dns if not d.startswith('.') and d not in ('templates', 'archive', '.apps_data')]" "\n"
+        '      for fn in fns:\n'
+        '        if fn.lower() == target_base:\n'
+        '          cand = os.path.join(dp, fn)\n'
+        '          if os.path.getmtime(cand) >= started_at and os.path.getsize(cand) > 0:\n'
+        '            actual_p = cand\n'
+        '            break\n'
+        '      if actual_p != p:\n'
+        '        break\n'
+        '  if not os.path.isfile(actual_p):\n'
+        "    if p.endswith('.zip') and expected_members:\n"
+        "      tlist = sorted(os.listdir(tdir_all)) if os.path.isdir(tdir_all) else []\n"
+        "      tnote = f' Exact files in `templates/`: {tlist} — use these exact filenames!' if tlist else ''\n"
+        '      issues.append(f"Required zip `{os.path.basename(p)}` (expected at `{p}`) does not exist yet. Write ONE script `/tmp/build_all.py` to generate all {len(expected_members)} required members {expected_members} and pack them flat at the ZIP root in write mode.{tnote}")\n'
+        '    else:\n'
+        "      issues.append(f'Required deliverable `{os.path.basename(p)}` (expected at `{p}`) does not exist yet. Do not leave it under a draft or alternate filename — create `{os.path.basename(p)}` now.')" "\n"
+        '    continue\n'
+        '  if os.path.getsize(actual_p) == 0:\n'
+        "    issues.append(f'Required deliverable `{actual_p}` is 0 bytes (empty).')" "\n"
+        '    continue\n'
+        "  if os.path.getmtime(actual_p) < started_at - 0.5:\n"
+        "    issues.append(f'Required deliverable `{actual_p}` is still the unmodified pre-existing starter stub from before the run started. Read `{actual_p}` and overwrite IT IN PLACE with your complete solution (do NOT write to a different path!).')\n"
         "    continue\n"
-        "  if os.path.getsize(p) == 0:\n"
-        "    issues.append(f'Required deliverable `{p}` is 0 bytes (empty).')\n"
-        "    continue\n"
-        "  if p.endswith('.docx'):\n"
-        "    validate_docx(os.path.basename(p), open(p, 'rb').read())\n"
-        "  elif p.endswith('.xlsx'):\n"
-        "    validate_xlsx(os.path.basename(p), open(p, 'rb').read())\n"
+        "  if actual_p.endswith('.docx'):" "\n"
+        "    validate_docx(os.path.basename(actual_p), open(actual_p, 'rb').read())" "\n"
+        "  elif actual_p.endswith('.xlsx'):" "\n"
+        "    validate_xlsx(os.path.basename(actual_p), open(actual_p, 'rb').read())" "\n"
+        "  elif actual_p.endswith('.csv') and 'register' in os.path.basename(actual_p).lower():" "\n"
+        "    validate_register_rows(os.path.basename(actual_p), list(csv.reader(io.StringIO(open(actual_p, 'rb').read().decode('utf-8', 'replace')))))" "\n"
+        "  elif actual_p.lower().endswith('.ifc'):\n"
+        "    validate_ifc(actual_p, open(actual_p, 'rb').read())\n"
+        "  elif actual_p.lower().endswith('.py'):\n"
+        "    py_txt = open(actual_p, 'rb').read().decode('utf-8', 'replace')\n"
+        "    if len(py_txt.strip()) < 150 or re.search(r'(NotImplementedError|Solution pending|\\bTODO\\b)', py_txt, re.I):\n"
+        "      issues.append(f'Required Python deliverable `{actual_p}` is still a stub ({len(py_txt.strip())} chars). Implement the complete script at `{actual_p}` and execute it via `bash` to verify exit code 0.')\n"
         "  elif p.endswith('.zip'):\n"
         "    try:\n"
         "      zip_mtime = os.path.getmtime(p)\n"
@@ -776,7 +1056,7 @@ class VerificationTracker:
         "        if not names:\n"
         "          issues.append(f'Required zip `{p}` has 0 file entries.')\n"
         "          continue\n"
-        "        dummy_names = [n for n in names if os.path.basename(n).lower().startswith(('placeholder', 'dummy', 'temp', 'test'))]\n"
+        "        dummy_names = [n for n in names if os.path.splitext(os.path.basename(n).lower())[0] in ('placeholder', 'dummy', 'temp', 'tmp', 'test', 'sample')]\n"
         "        if dummy_names:\n"
         "          issues.append(f'Zip `{p}` contains dummy/placeholder file(s) {dummy_names}. Remove them and package the real required deliverables.')\n"
         "        if len(names) != len(set(names)):\n"
@@ -785,6 +1065,14 @@ class VerificationTracker:
         "        empty_entries = [i.filename for i in infos if i.file_size == 0]\n"
         "        if empty_entries:\n"
         "          issues.append(f'Zip `{p}` contains empty (0-byte) file(s): {empty_entries}')\n"
+        "        empty_dirs = [i.filename for i in zf.infolist() if i.is_dir() and not any(n.startswith(i.filename) for n in names)]\n"
+        "        if empty_dirs:\n"
+        "          issues.append(f'Zip `{p}` contains empty directory entry(ies) {empty_dirs} with 0 files inside. Populate them and rebuild `{p}` in write mode (w).')\n"
+        "        bad_keep = [n for n in names if os.path.basename(n).lower() in ('.keep', '.gitkeep') or n.lower().endswith('.zip')]\n"
+        "        if bad_keep:\n"
+        "          issues.append(f'Zip `{p}` contains forbidden junk/nested-zip entry(ies) {bad_keep}. Delete `.keep` from the zip and rebuild `{p}` with Python zipfile in write mode (w) — NEVER run `zip -r output/submission.zip output/`.')\n"
+        "        if any(n.startswith(('output/', 'submission/')) for n in names):\n"
+        "          issues.append(f'Zip `{p}` wraps files under an extra `output/` or `submission/` prefix ({names[:5]}), which breaks the grader. Rebuild `{p}` in write mode (w) with files at the ZIP ROOT (e.g. `arcname=os.path.relpath(src, out_dir)`), never via `zip -r output/submission.zip output/`.')\n"
         "        if want_root and any('/' in n for n in names):\n"
         "          issues.append(\n"
         "              f'Zip `{p}` has nested directory paths ({names[:5]}), but the task requires files AT THE ROOT of the zip. '\n"
@@ -795,12 +1083,20 @@ class VerificationTracker:
         "              f'Zip `{p}` packed raw container/input paths ({names[:4]}) instead of clean deliverables. '\n"
         "              'Rebuild it in write mode (w) with Python zipfile using `zf.write(src, arcname=os.path.basename(src))` containing ONLY your finished deliverables.'\n"
         "          )\n"
+        "        zip_sz = os.path.getsize(p)\n"
+        "        if zip_sz > 25 * 1024 * 1024:\n"
+        "          issues.append(f'Zip `{p}` is oversized ({zip_sz / (1024*1024):.1f} MiB, limit 25 MiB) — never pack `submission.zip` recursively into itself or zip raw `project/` inputs! Delete `{p}` and repack ONLY your finished deliverables in write mode (w).')\n"
         "        if expected_members:\n"
         "          present = set(names) if want_root else {os.path.basename(n) for n in names}\n"
         "          missing = [m for m in expected_members if m not in present]\n"
         "          if missing:\n"
+        "            on_disk = [m for m in missing if os.path.isfile(os.path.join(project_root, 'output', m)) or os.path.isfile(os.path.join(project_root, m))]\n"
+        "            not_yet = [m for m in missing if m not in on_disk]\n"
+        "            disk_note = f' Already on disk in output/ (just pack them): {on_disk}.' if on_disk else ''\n"
+        "            todo_note = f' Still need to be created: {not_yet}.' if not_yet else ''\n"
         "            issues.append(\n"
-        "                f'Zip `{p}` is missing required file(s) at its root: {missing} (currently contains: {names}).'\n"
+        "                f'Zip `{p}` is missing required file(s) at its root: {missing} (currently contains: {names}).{disk_note}{todo_note} '\n"
+        "                'Repack ALL required members with Python zipfile in write mode (w) using arcname=os.path.basename(src) — NEVER shell zip -w or .keep.'\n"
         "            )\n"
         "        # Detect stale zip when a newer loose deliverable exists on disk\n"
         "        for info in infos:\n"
@@ -814,12 +1110,138 @@ class VerificationTracker:
         "          if info.filename.endswith('.xlsx') and info.filename not in seen_xlsx:\n"
         "            seen_xlsx.add(info.filename)\n"
         "            validate_xlsx(info.filename, zf.read(info), in_zip=p)\n"
+        "          elif info.filename.lower().endswith('.pdf'):\n"
+        "            raw_pdf = zf.read(info)\n"
+        "            if not raw_pdf.startswith(b'%PDF-') or len(raw_pdf) < 500:\n"
+        "              issues.append(f'PDF `{info.filename}` inside `{p}` is invalid or empty ({len(raw_pdf)} bytes). Generate a real PDF using reportlab/pymupdf and re-zip `{p}`.')\n"
+        "          elif info.filename.lower().endswith('.dxf'):\n"
+        "            raw_dxf = zf.read(info)\n"
+        "            if b'ENTITIES' not in raw_dxf or b'EOF' not in raw_dxf or len(raw_dxf) < 200:\n"
+        "              issues.append(f'DXF `{info.filename}` inside `{p}` is invalid or empty ({len(raw_dxf)} bytes). Generate it properly with `ezdxf` and re-zip `{p}`.')\n"
+        "          elif info.filename.lower().endswith('.ifc'):\n"
+        "            validate_ifc(info.filename, zf.read(info), in_zip=p)\n"
         "          elif info.filename.endswith(('.md', '.txt', '.csv', '.json', '.py')) and info.file_size < 500000:\n"
-        "            txt = zf.read(info).decode('utf-8', 'replace')\n"
-        "            if re.search(r'\\b(TODO|FIXME|TBD|PLACEHOLDER)\\b', txt, re.I):\n"
-        "              issues.append(f'File `{info.filename}` inside `{p}` still contains placeholder/TODO text — replace with real engineering values and re-zip `{p}`.')\n"
+        "            raw_m = zf.read(info)\n"
+        "            base_low = os.path.basename(info.filename).lower()\n"
+        "            if base_low.endswith('.json') and base_low in tmpl_bytes:\n"
+        "              try:\n"
+        "                t_obj = json.loads(tmpl_bytes[base_low].decode('utf-8', 'replace'))\n"
+        "                g_obj = json.loads(raw_m.decode('utf-8', 'replace'))\n"
+        "                if isinstance(t_obj, dict) and isinstance(g_obj, dict):\n"
+        "                  miss_k = [k for k in t_obj.keys() if k not in g_obj]\n"
+        "                  if miss_k:\n"
+        "                    issues.append(f'JSON `{info.filename}` inside `{p}` is missing required template key(s): {miss_k}. Preserve all top-level keys from `templates/{base_low}` and re-zip `{p}`.')\n"
+        "              except Exception as je:\n"
+        "                issues.append(f'JSON `{info.filename}` inside `{p}` is invalid JSON: {je}')\n"
+        "            if base_low in tmpl_bytes and raw_m == tmpl_bytes[base_low]:\n"
+        "              issues.append(f'File `{info.filename}` inside `{p}` is an unmodified copy of the starter template. Populate it with real computed values and re-zip `{p}`.')\n"
+        "            txt = raw_m.decode('utf-8', 'replace')\n"
+        "            if re.search(r'(\\b(?:TODO|FIXME|TBD|PLACEHOLDER)\\b|example\\.com|\\[Link to [^\\]]{1,40}\\]|<(?:LRFD or ASD|insert [^>]{1,40}|key of [^>]{1,40}|your [^>]{1,40}|select [^>]{1,40}|tbd|todo)>)', txt, re.I):\n"
+        "              issues.append(f'File `{info.filename}` inside `{p}` still contains template placeholder/TODO text — replace with real engineering values and re-zip `{p}`.')\n"
+        "            if base_low.endswith('.csv') and 'register' in base_low:" "\n"
+        '              validate_register_rows(info.filename, list(csv.reader(io.StringIO(txt))), in_zip=p)\n'
+        "            elif base_low.endswith('.csv'):\n"
+        "              _crows = [r for r in csv.reader(io.StringIO(txt)) if any(str(c or '').strip() for c in r)]\n"
+        "              if len(_crows) < 2 or len(_crows[0]) < 2:\n"
+        "                issues.append(f'CSV `{info.filename}` inside `{p}` is a stub/empty ({len(_crows)} row(s), {len(_crows[0]) if _crows else 0} col(s)). Populate it with the exact column headers from task.md and ALL real computed data rows, then rebuild `{p}` in write mode (w).')\n"
+        "            if base_low.endswith('.md') and len(txt.strip()) < 150:\n"
+        "              issues.append(f'Markdown file `{info.filename}` inside `{p}` is a stub ({len(txt.strip())} chars). Write the complete engineering narrative citing governing documents, clauses, calculations, and results, then rebuild `{p}` in write mode (w).')\n"
         "    except Exception as e:\n"
-        "      issues.append(f'Required zip `{p}` is invalid/corrupt: {e}')\n"
+        "      zsz = os.path.getsize(p) if os.path.isfile(p) else 0\n"
+        "      sz_note = f' (size={zsz/(1024*1024):.1f} MiB — delete it and avoid zipping output/ into itself!)' if zsz > 25 * 1024 * 1024 else ''\n"
+        "      issues.append(f'Required zip `{p}` is invalid/corrupt: {e}{sz_note}')\n"
+        "checked = {os.path.realpath(p) for p in paths if os.path.exists(p)}\n"
+        "zipped_bases = set()\n"
+        "for _zp in paths:\n"
+        "  if _zp.endswith('.zip') and os.path.isfile(_zp):\n"
+        "    try:\n"
+        "      with zipfile.ZipFile(_zp, 'r') as _zf:\n"
+        "        zipped_bases.update(os.path.basename(n).lower() for n in _zf.namelist())\n"
+        "    except Exception:\n"
+        "      pass\n"
+        "scan_roots = []\n"
+        "for r in (project_root, '/filesystem', '/app/files', '/app/output'):\n"
+        "  if r and os.path.isdir(r):\n"
+        "    rr = os.path.realpath(r)\n"
+        "    if rr not in scan_roots:\n"
+        "      scan_roots.append(rr)\n"
+        "for r in scan_roots:\n"
+        "  for dp, dns, fns in os.walk(r):\n"
+        "    dns[:] = [d for d in dns if not d.startswith('.') and d not in ('__pycache__', 'node_modules', '.apps_data')]\n"
+        "    for fn in fns:\n"
+        "      low = fn.lower()\n"
+        "      if not low.endswith(('.docx', '.xlsx', '.pdf', '.zip', '.csv', '.ifc')):\n"
+        "        continue\n"
+        "      fp = os.path.join(dp, fn)\n"
+        "      rp = os.path.realpath(fp)\n"
+        "      if rp in checked or low in zipped_bases:\n"
+        "        continue\n"
+        "      try:\n"
+        "        st = os.stat(fp)\n"
+        "      except OSError:\n"
+        "        continue\n"
+        "      if st.st_mtime < started_at:\n"
+        "        continue\n"
+        "      checked.add(rp)\n"
+        "      if st.st_size == 0:\n"
+        "        issues.append(f'Created deliverable `{fp}` is 0 bytes (empty).')\n"
+        "        continue\n"        "      if any(os.path.basename(fp).lower() == k for k in tmpl_bytes) and open(fp, 'rb').read() == tmpl_bytes[os.path.basename(fp).lower()]:\n"
+        "        issues.append(f'File `{fp}` in `output/` is an unmodified template copy. Populate it with computed engineering values before finishing.')\n"
+        "        continue\n"
+        "      raw = open(fp, 'rb').read()\n"
+        "      if low.endswith('.docx'):\n"
+        "        validate_docx(fp, raw)\n"
+        "      elif low.endswith('.xlsx'):\n"
+        "        validate_xlsx(fp, raw)\n"
+        "      elif low.endswith('.csv') and 'register' in os.path.basename(fp).lower():" "\n"
+        "        validate_register_rows(os.path.basename(fp), list(csv.reader(io.StringIO(raw.decode('utf-8', 'replace')))))" "\n"
+        "      elif low.endswith('.csv'):\n"
+        "        _crows = [r for r in csv.reader(io.StringIO(raw.decode('utf-8', 'replace'))) if any(str(c or '').strip() for c in r)]\n"
+        "        if len(_crows) < 2 or len(_crows[0]) < 2:\n"
+        "          issues.append(f'Created CSV `{fp}` is a stub/empty ({len(_crows)} row(s), {len(_crows[0]) if _crows else 0} col(s)). Populate it with real column headers and computed data rows.')\n"
+        "      elif low.endswith('.pdf'):\n"
+        "        if not raw.startswith(b'%PDF-') or len(raw) < 500:\n"
+        "          issues.append(f'Created PDF `{fp}` is invalid or empty ({len(raw)} bytes). Generate a real PDF using a Python PDF library.')\n"
+        "      elif low.endswith('.zip'):\n"
+        "        if not zipfile.is_zipfile(io.BytesIO(raw)):\n"
+        "          issues.append(f'Created zip `{fp}` is invalid/corrupt. Build it with Python zipfile in write mode (\"w\").')\n"
+        "      elif low.endswith('.ifc'):\n"
+        "        validate_ifc(fp, raw)\n"
+        "if not paths and want_output_dir:\n"
+        "  new_out_files = []\n"
+        "  for out_cand in (os.path.join(project_root, 'output'), '/app/files/output', '/filesystem/output'):\n"
+        "    if os.path.isdir(out_cand):\n"
+        "      for dp, _, fns in os.walk(out_cand):\n"
+        "        for fn in fns:\n"
+        "          if fn.startswith('.'): continue\n"
+        "          fp = os.path.join(dp, fn)\n"
+        "          try:\n"
+        "            st = os.stat(fp)\n"
+        "          except OSError:\n"
+        "            continue\n"
+        "          if st.st_size > 0 and st.st_mtime >= started_at:\n"
+        "            new_out_files.append(fp)\n"
+        "  if not new_out_files and not checked:\n"
+        "    if want_word_memo:\n"
+        "      issues.append('No Word memo (.docx) deliverable has been created under `output/` yet. Write `/tmp/build_memo.py` using `python-docx` to generate `output/<memo>.docx` and run `python3 /tmp/build_memo.py` before finishing.')\n"
+        "    else:\n"
+        "      issues.append('No deliverable files have been created under `output/` yet. Generate and save all required deliverables under `output/` before finishing.')\n"
+        "  elif want_word_memo and not any(f.lower().endswith('.docx') for f in list(new_out_files) + list(checked)):\n"
+        "    issues.append('The task requires a Word memo (`.docx`) under `output/`, but no `.docx` file was generated. Create it with `python-docx` via `/tmp/build_memo.py` before finishing.')\n"
+        "for _dp in paths:\n"
+        "  if isinstance(_dp, str) and _dp.lower().endswith('.docx') and os.path.isfile(_dp):\n"
+        "    try:\n"
+        "      import xml.etree.ElementTree as _ET\n"
+        "      with zipfile.ZipFile(_dp) as _zf:\n"
+        "        _root = _ET.fromstring(_zf.read('word/document.xml'))\n"
+        "        _dtxt = ' '.join(''.join(_e.itertext()).strip() for _e in _root.iter() if _e.tag.endswith('}p'))\n"
+        "      _dlow = _dtxt.lower()\n"
+        "      if len(_dtxt.strip()) < 350 or any(_k in _dlow for _k in ('placeholder', 'please update with', 'please review and update', 'insert details', '[todo')):\n"
+        "        issues.append(f'Word document `{_dp}` is a stub/placeholder ({len(_dtxt.strip())} chars). Replace it with the complete engineering response citing every audited schedule defect, adopted code breach, required rework, responsible party, and inspection/permit hold.')\n"
+        "      elif '```' in _dtxt or 'mcp openproject' in _dlow:\n"
+        "        issues.append(f'Word document `{_dp}` contains raw Markdown fences or fake CLI commands. Format cleanly in Word and call OpenProject via JSON mcp_call.')\n"
+        "    except Exception as _ex:\n"
+        "      issues.append(f'Word document `{_dp}` is unreadable/corrupt: {_ex}')\n"
         "print(json.dumps(issues))\n"
         "PY"
     )
@@ -829,16 +1251,99 @@ class VerificationTracker:
     except Exception:
       return []
 
-  async def check_before_done(self, finish_margin: float) -> str | None:
-    if not ENABLE_VERIFY_GATE or self.retries >= MAX_VERIFY_RETRIES:
+  async def check_before_done(self, finish_margin: float, reply_text: str = "") -> str | None:
+    hard_cap = MAX_VERIFY_RETRIES + 6
+    if not ENABLE_VERIFY_GATE or self.retries >= hard_cap:
       return None
     left = self.session.time_left()
     if left is not None and left < finish_margin + 90:
       return None
 
+    if self.retries >= MAX_VERIFY_RETRIES:
+      hard_issues = await self.missing_deliverables()
+      if not hard_issues:
+        return None
+      self.retries += 1
+      await self.session.log(
+          f"verify_gate hard-blocked premature exit (attempt {self.retries}/{hard_cap}): "
+          f"{len(hard_issues)} issue(s)"
+      )
+      if any("not a zip file" in m.lower() or "dxf `" in m.lower() for m in hard_issues):
+        hard_issues.append(
+            "CRITICAL FIX: Your script wrote plain text into a binary .xlsx/.dxf file. "
+            "NEVER use open('*.xlsx', 'w') or open('*.dxf', 'w') — edit `/tmp/build_all.py` to use "
+            "`openpyxl.Workbook()` (or `openpyxl.load_workbook(...)`) + `wb.save(...)` and `ezdxf.new()` + `doc.saveas(...)`. "
+            "Do NOT re-run `/tmp/build_all.py` unchanged!"
+        )
+      bullet_list = "\n".join(f"{i+1}. {msg}" for i, msg in enumerate(hard_issues))
+      if self.template_files:
+        t_hint = f"Load exact starter template(s) {self.template_files} (keep headers), "
+      else:
+        t_hint = "Note: this workspace has NO `templates/` directory — do NOT access `templates/`. "
+      wants_zip = any(str(d).lower().endswith(".zip") for d in (self.expected_deliverables or []))
+      if wants_zip:
+        action_tail = (
+            f"{t_hint}Update your existing `/tmp/build_all.py` (keep ALL already-built deliverables), "
+            "generate every required member in `output/`, pack them flat at the root of `output/submission.zip` "
+            "using Python `zipfile.ZipFile(..., 'w')` (never shell `zip -w` or `.keep`), and print `namelist()`."
+        )
+      else:
+        action_tail = (
+            f"Write/update the exact required deliverable(s) {self.expected_deliverables} directly in place "
+            "(do NOT invent a submission.zip if not requested), and run your script via `bash` to verify exit code 0."
+        )
+      return (
+          "HARD VERIFICATION FAILURE — required deliverable(s) are still missing or invalid. "
+          "Do NOT write tutorial instructions for the user; execute tools (`write_file`, `bash`) yourself right now:\n"
+          f"{bullet_list}\n\n"
+          f"{action_tail}"
+      )
+
     issues: list[str] = []
 
     is_real_task = self.workspace_file_count >= 5 or len(self.session.instruction) > 300
+    min_reads = 5 if self.workspace_file_count >= 15 else 3
+    if is_real_task and self.input_read_count < min_reads and self.retries < 5:
+      read_json = json.dumps(sorted(self.read_files))
+      root_json = json.dumps(self.project_root)
+      try:
+        rchk = await self.session.exec(
+            "python3 - <<'PY'\n"
+            "import json, os\n"
+            f"root = {root_json}\n"
+            f"read_set = set({read_json})\n"
+            "cands = []\n"
+            "for dp, dns, fns in os.walk(root):\n"
+            "  dns[:] = sorted(d for d in dns if not d.startswith('.') and d.lower() not in ('output', 'submission', '90_archive', 'archive', 'library', '__pycache__'))\n"
+            "  for fn in sorted(fns):\n"
+            "    fl = fn.lower()\n"
+            "    if fl in read_set or 'superseded' in fl or fl in ('task.md', 'instruction.md', '.keep', 'sha256sums'): continue\n"
+            "    if not fl.endswith(('.pdf', '.docx', '.xlsx', '.csv', '.txt', '.md', '.json', '.dxf', '.png')): continue\n"
+            "    cands.append(os.path.join(dp, fn))\n"
+            "def _p(fp):\n"
+            "  pl = fp.lower()\n"
+            "  for i, k in enumerate(('/30_', '/40_', '/70_', '/00_', '/10_', '/20_', '/project/', '/templates/')):\n"
+            "    if k in pl: return (i, fp)\n"
+            "  return (20, fp)\n"
+            "print(json.dumps(sorted(cands, key=_p)[:6]))\n"
+            "PY",
+            15,
+        )
+        top_unread = json.loads(rchk.get("output", "").strip().splitlines()[-1])
+      except Exception:
+        top_unread = []
+      if top_unread:
+        self.retries += 1
+        await self.session.log(
+            f"verify_gate early-read gate (attempt {self.retries}/{MAX_VERIFY_RETRIES}): {self.input_read_count} read"
+        )
+        flist = "\n".join(f"- `{fp}`" for fp in top_unread)
+        return (
+            f"PHASE 1 INCOMPLETE — you have only read {self.input_read_count} project/template file(s). "
+            "Do NOT write code or deliverables yet. Invoke the `read_file` JSON tool right now on these key files first:\n"
+            f"{flist}\n\n"
+            "Call `read_file` on the first unread file above right now."
+        )
     if is_real_task and self.input_read_count == 0:
       issues.append(
           "You have NOT read any project input documents (PDFs, DOCX specs, schedules, drawings, or data files) yet. "
@@ -877,7 +1382,148 @@ class VerificationTracker:
               + ". Call `read_file` on each of these files, cross-check their findings against the specs/RFI log, and update your deliverable before finishing."
           )
 
+    if self.retries < 6:
+      std_prefixes = ("NEC-", "NFPA-", "IEEE-", "ASTM-", "ASCE-", "IEC-", "ISO-", "ANSI-", "UL-", "NEMA-", "IBC-", "IFC-", "REV-")
+      instr_txt = self.session.instruction or ""
+      low_instr_txt = instr_txt.lower()
+      proj_ids = []
+      for tok in re.findall(r"\b[A-Z]{2,5}-\d{2,4}(?:-\d{2,4})?\b", instr_txt):
+        if not tok.startswith(std_prefixes) and tok not in proj_ids:
+          proj_ids.append(tok)
+      _deliv_bases = [posixpath.basename(dp).lower() for dp in self.expected_deliverables]
+      for stem in re.findall(r"\b[A-Za-z0-9]+(?:_[A-Za-z0-9-]+){2,}\b", instr_txt):
+        if stem not in proj_ids and not any(stem.lower() in db for db in _deliv_bases):
+          proj_ids.append(stem)
+      _stop = {
+          "office", "complex", "solar", "field", "project", "program", "review",
+          "letter", "draft", "document", "permission", "operate", "system",
+          "operations", "center", "realty", "partners", "community", "backlog",
+          "openproject", "company", "engineering", "distribution", "protection",
+          "planning", "group", "separate", "nothing", "matters", "working",
+          "record", "stands", "before", "after", "under", "check", "summary",
+          "schedule", "design", "study", "model", "sheet", "revision", "permit",
+          "request", "reply", "checklist", "standard", "standards", "agreement",
+          "contract", "executed", "approval", "final", "report", "reports",
+          "status", "queue", "position", "these", "records", "outside", "issued",
+          "keeps", "behind", "their", "which", "whether", "anything", "including",
+          "recording", "determination", "settled", "utility", "utilities", "alleniom",
+      }
+      cands = []
+      for w in re.findall(r"\b[A-Z][a-z]{4,}\b", instr_txt):
+        wl = w.lower()
+        if wl not in _stop and wl not in cands:
+          cands.append(wl)
+      for dp in self.expected_deliverables:
+        for part in re.split(r"[^a-zA-Z0-9]+", posixpath.splitext(posixpath.basename(dp))[0]):
+          pl = part.lower()
+          if len(pl) >= 5 and pl not in _stop and pl not in cands:
+            cands.append(pl)
+      want_telem = any(k in low_instr_txt for k in ("rtu", "scada", "telemetry"))
+      if proj_ids or cands or want_telem:
+        deliv_low = {posixpath.basename(p).lower() for p in self.expected_deliverables}
+        try:
+          pchk = await self.session.exec(
+              "python3 - <<'PY'\n"
+              "import json, os\n"
+              f"ids = {json.dumps([x.lower() for x in proj_ids])}\n"
+              f"cands = {json.dumps(cands[:12])}\n"
+              f"want_telem = {want_telem!r}\n"
+              f"read_set = {json.dumps(sorted(self.read_files))}\n"
+              f"deliv_set = {json.dumps(sorted(deliv_low))}\n"
+              "all_f = []\n"
+              "for r in ['/filesystem', '/app/files', os.getcwd()]:\n"
+              "  if not os.path.isdir(r): continue\n"
+              "  for dp, dns, fns in os.walk(r):\n"
+              "    dns[:] = [d for d in dns if not d.startswith('.') and d.lower() not in ('output', 'submission', 'templates', 'superseded', 'archive', '.apps_data')]\n"
+              "    for fn in fns:\n"
+              "      fp = os.path.join(dp, fn)\n"
+              "      if fp not in all_f: all_f.append(fp)\n"
+              "rare = [c for c in cands if 1 <= sum(1 for fp in all_f if c in os.path.basename(fp).lower()) <= 12]\n"
+              "unread = []\n"
+              "for fp in all_f:\n"
+              "  fl = os.path.basename(fp).lower()\n"
+              "  if fl in read_set or fl in deliv_set or '/90_archive/' in fp.lower() or 'superseded' in fl: continue\n"
+              "  m = any(pid in fl for pid in ids) or any(c in fl for c in rare)\n"
+              "  if (not m) and want_telem and '/standards/' in fp.lower() and 'telemetry' in fl: m = True\n"
+              "  if m: unread.append(fp)\n"
+              "def _prio(fp):\n"
+              "  p = fp.lower()\n"
+              "  if '/library/' in p: return (99, fp)\n"
+              "  for i, d in enumerate(('/templates/', '/drawings/', '/addenda/', '/criteria/', '/product_data/', '/project/30_', '/project/40_', '/project/70_', '/project/00_', '/project/', '/contracts/', '/correspondence/', '/standards/', '/commissioning/', '/equipment/')):\n"
+              "    if d in p: return (i, fp)\n"
+              "  return (50, fp)\n"
+              "print(json.dumps(sorted(unread, key=_prio)[:10]))\n"
+              "PY",
+              15,
+          )
+          unread_proj = json.loads(pchk.get("output", "").strip().splitlines()[-1])
+        except Exception:
+          unread_proj = []
+        if unread_proj:
+          issues.append(
+              "You have NOT inspected all project-specific files (contracts/ISAs, correspondence, standards, and schedules) matching this site/project: "
+              + ", ".join(unread_proj)
+              + ". Call `read_file` on EVERY one of these files, cross-check contractual terms, standards, power/telemetry dependencies, and equipment schedules, and update your deliverable before finishing."
+          )
+    if self._stale_inputs and self.retries < 3:
+      _delivs = {posixpath.basename(p).lower() for p in (getattr(self, "expected_deliverables", None) or getattr(self, "deliverables", None) or getattr(self, "written_files", None) or [])}
+      _fresh_inputs = [f for f in self._stale_inputs if f not in _delivs]
+      if _fresh_inputs:
+        issues.append(
+            f"Stale deliverable: you read new project/schedule file(s) {_fresh_inputs[:6]} AFTER your last deliverable write/build, "
+            "so the deliverable on disk does not reflect those files. Audit every row of those newly read files for code breaches, "
+            "defects, or requirements, update and REBUILD your deliverable(s), and verify before finishing."
+        )
+    if self.has_mcp_tools and self.retries < 3:
+      _low_ins = (self.session.instruction or "").lower()
+      if "openproject" in _low_ins and any(k in _low_ins for k in ("work package", "ticket", "issue")) and any(k in _low_ins for k in ("open ", "create ", "update ", "add ", "log ")):
+        _called = getattr(self, "mcp_called_tools", [])
+        _has_op_write = any("openproject" in t and any(v in t for v in ("create", "update", "patch", "post", "add", "edit")) for t in _called)
+        if not _has_op_write:
+          issues.append(
+              "The prompt requires creating/updating an OpenProject work package via MCP, but no OpenProject write tool has run yet "
+              "(read-only calendar calls do not count, and `mcp_call` is a JSON tool—never run it in bash). "
+              "Invoke the `mcp_find` tool with query `openproject create work_package`, look up the target project ID, "
+              "and invoke `mcp_call` to create the work package before finishing."
+          )
+    if self.has_mcp_tools and self.mcp_call_count == 0 and self.retries < 3:
+      issues.append(
+          "This task exposes live workspace MCP tools (such as email, calendar, OpenProject, or wiki), "
+          "but you have made 0 MCP tool calls. Query relevant emails, calendar events, and open tickets for this project "
+          "(for scheduled inspections, holds, or required updates) before finalizing your deliverable."
+      )
+
     issues.extend(await self.missing_deliverables())
+    if not self.expected_deliverables and self.retries < 3:
+      _low_i = (self.session.instruction or "").lower()
+      if any(k in _low_i for k in ("saved as", "save it as", "save as", ".docx", ".xlsx", ".pdf", ".csv", ".zip", "memo", "report")):
+        try:
+          _zchk = await self.session.exec(
+              "python3 - <<'PY'\n"
+              "import os\n"
+              f"t0 = {self.started_at - 1.0!r}\n"
+              "new_f = []\n"
+              "for r in ['/filesystem', '/app/files']:\n"
+              "  if not os.path.isdir(r): continue\n"
+              "  for dp, dns, fns in os.walk(r):\n"
+              "    dns[:] = [d for d in dns if not d.startswith('.') and d.lower() != '.apps_data']\n"
+              "    for fn in fns:\n"
+              "      fp = os.path.join(dp, fn)\n"
+              "      try:\n"
+              "        if os.path.getmtime(fp) >= t0: new_f.append(fp)\n"
+              "      except OSError: pass\n"
+              "print(len(new_f))\n"
+              "PY",
+              15,
+          )
+          _n_new = int((_zchk.get("output", "0").strip().splitlines() or ["0"])[-1])
+        except Exception:
+          _n_new = 1
+        if _n_new == 0:
+          issues.append(
+              "No deliverable file was created or updated in `/filesystem` yet. "
+              "Generate the requested deliverable file on disk, verify it opens cleanly with exit code 0, and only then finish."
+          )
 
     graded_writes = [p for p in self.written_files if not is_scratch_path(p)]
     for path in graded_writes:
@@ -931,6 +1577,20 @@ class VerificationTracker:
           "the generated output file before finishing."
       )
 
+    if self.last_scratch_py_unrun:
+      issues.append(
+          f"You last modified `{self.last_scratch_py_unrun}` without running it to completion (exit code 0). "
+          f"Execute `python3 {self.last_scratch_py_unrun}` via `bash`, verify exit code 0 and its printed results, "
+          "and confirm your deliverables reflect the computed values before finishing."
+      )
+
+    if reply_text and not issues and not self._built_once and self.expected_deliverables:
+      low_r = reply_text.lower()
+      if any(k in low_r for k in ("follow these steps", "to resolve the issue", "run this script", "execute the following")):
+        issues.append(
+            "Do NOT output step-by-step instructions for the user — you are the autonomous agent. "
+            "Use `write_file` and `bash` to generate and verify every required deliverable yourself right now."
+        )
     if not issues:
       return None
 
@@ -939,7 +1599,15 @@ class VerificationTracker:
         f"verify_gate blocked premature exit (attempt {self.retries}/{MAX_VERIFY_RETRIES}): "
         f"{len(issues)} issue(s)"
     )
+    if any("not a zip file" in m.lower() or "dxf `" in m.lower() for m in issues):
+      issues.append(
+          "CRITICAL FIX: Your script wrote plain text into a binary .xlsx/.dxf file. "
+          "NEVER use open('*.xlsx', 'w') or open('*.dxf', 'w') — edit `/tmp/build_all.py` to use "
+          "`openpyxl.Workbook()` (or `openpyxl.load_workbook(...)`) + `wb.save(...)` and `ezdxf.new()` + `doc.saveas(...)`. "
+          "Do NOT re-run `/tmp/build_all.py` unchanged!"
+      )
     bullet_list = "\n".join(f"{i+1}. {msg}" for i, msg in enumerate(issues))
+    _check_ifc_and_json(self.project_root, issues)
     return (
         "VERIFICATION CHECK FAILED — do NOT finish yet. Fix every issue below using your tools:\n"
         f"{bullet_list}\n\n"

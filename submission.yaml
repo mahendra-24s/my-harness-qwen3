@@ -13,19 +13,19 @@
 # limitations under the License.
 
 name: local-model
-model_api: google-cloud/gemini-4-argon
+model_api: google-cloud/gemini-4-neon
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
   TOKEN_LIMIT_PARAM: "max_tokens"
-  REASONING_EFFORT: "low"
-  MAX_OUTPUT_TOKENS: "4096"
-  COMPACT_AT_TOKENS: "9000"
+  REASONING_EFFORT: "high"
+  MAX_OUTPUT_TOKENS: "16384"
+  COMPACT_AT_TOKENS: "48000"
   MAX_REASONING_CHARS: "0"
-  PER_CALL_TIMEOUT_SEC: "180"
-  MAX_TURNS: "55"
+  PER_CALL_TIMEOUT_SEC: "300"
+  MAX_TURNS: "60"
   ENABLE_AUTO_RECON: "1"
   ENABLE_VERIFY_GATE: "1"
   MAX_VERIFY_RETRIES: "8"
